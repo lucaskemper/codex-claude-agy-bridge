@@ -110,6 +110,18 @@ test('readRecords ignores unsafe and mismatched registry entries', (t) => {
   assert.deepEqual(readRecords(dir).map((r) => r.name), ['safe']);
 });
 
+test('native Claude 0664 records work only inside an owned private registry', (t) => {
+  const dir = tempDir(t);
+  writeRecord(dir, { pid: 10, messagingSocketPath: '/tmp/10.sock', name: 'native' });
+  fs.chmodSync(path.join(dir, '10.json'), 0o664);
+  assert.deepEqual(readRecords(dir).map((r) => r.name), ['native']);
+  fs.chmodSync(dir, 0o755);
+  assert.deepEqual(readRecords(dir), []);
+  fs.chmodSync(dir, 0o700);
+  fs.chmodSync(path.join(dir, '10.json'), 0o666);
+  assert.deepEqual(readRecords(dir), []);
+});
+
 test('listSessions keeps live records with matching start times', async (t) => {
   const config = tempDir(t);
   const registry = path.join(config, 'sessions');
