@@ -15,6 +15,7 @@ import path from 'node:path';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
+import { readProcStart } from './peer.mjs';
 
 const execFileAsync = promisify(execFile);
 
@@ -30,6 +31,79 @@ export function agyDataDir(env = process.env) {
 
 export function defaultAgentApiBin(env = process.env) {
   return env.AGENTAPI_BIN || path.join(agyDataDir(env), 'bin', 'agentapi');
+}
+
+/** Native CLI hooks do not always inherit the authenticated local API context. */
+export function canPush(env = process.env) {
+  return Boolean(env.AGENTAPI_BIN || (env.ANTIGRAVITY_LS_ADDRESS && env.ANTIGRAVITY_CSRF_TOKEN));
+}
+
+/**
+ * Prefer the native CLI entrypoint over AGY's generated agentapi shell wrapper.
+ * The wrapper can retain the path of a deleted executable after an AGY update.
+ * An explicit AGENTAPI_BIN remains authoritative; never retry a send through a
+ * different command, because the first attempt may already have been accepted.
+ */
+export async function resolveAgentApiCommand({ env = process.env, parentExe } = {}) {
+  if (env.AGENTAPI_BIN !== undefined) return env.AGENTAPI_BIN;
+  if (env.AGY_CLI_PATH !== undefined) return { bin: env.AGY_CLI_PATH, args: ['agentapi'] };
+
+  const candidates = [];
+  if (typeof parentExe === 'string' && path.isAbsolute(parentExe) && AGY_PROC_RE.test(parentExe)) {
+    // Prefer the stable launcher next to a versioned/retired parent executable.
+    for (const name of ['agy', 'antigravity']) candidates.push(path.join(path.dirname(parentExe), name));
+    candidates.push(parentExe);
+  }
+  for (const dir of (env.PATH || '').split(path.delimiter).filter((dir) => path.isAbsolute(dir))) {
+    for (const name of ['agy', 'antigravity']) candidates.push(path.join(dir, name));
+  }
+  for (const bin of new Set(candidates)) {
+    try {
+      await fs.promises.access(bin, fs.constants.X_OK);
+      const { stdout, stderr } = await execFileAsync(bin, ['agentapi', '--help'], {
+        timeout: 3000, maxBuffer: 64 * 1024, env,
+      });
+      const help = stdout + stderr;
+      if (/Usage: agentapi\b/.test(help) && /\bsend-message\b/.test(help) && /\bget-conversation-metadata\b/.test(help)) {
+        return { bin, args: ['agentapi'] };
+      }
+    } catch {
+      // Discovery is read-only. Unknown or missing native entrypoints use the wrapper.
+    }
+  }
+  return defaultAgentApiBin(env);
+}
+
+function agentApiCommand(command) {
+  if (typeof command === 'string' && command && !command.includes('\0')) return { bin: command, args: [] };
+  if (command && typeof command.bin === 'string' && command.bin && !command.bin.includes('\0') &&
+      Array.isArray(command.args) && command.args.length === 1 && command.args[0] === 'agentapi') {
+    return { bin: command.bin, args: ['agentapi'] };
+  }
+  throw new Error('Invalid Antigravity agentapi command.');
+}
+
+function reportedFailure(stdout) {
+  let result;
+  try { result = JSON.parse(stdout); } catch { return undefined; }
+  for (const value of [result, result?.response]) {
+    if (value && (value.error || value.ok === false || value.success === false)) {
+      return value.error?.message ?? value.error ?? value.message ?? 'command reported failure';
+    }
+  }
+  return undefined;
+}
+
+function pushFailure(detail, text, uncertain = false) {
+  // A native RPC transport failure does not establish whether the peer accepted
+  // the request. Retain it for explicit reconciliation instead of duplicating it.
+  uncertain ||= /\bcode\s*=\s*(?:Unavailable|DeadlineExceeded|Internal|Unknown|Canceled|Cancelled|DataLoss)\b/i.test(String(detail));
+  const summary = String(detail).replaceAll(text, '[message redacted]')
+    .replaceAll(JSON.stringify(text).slice(1, -1), '[message redacted]')
+    .trim().split('\n').slice(-3).join(' ').slice(0, 512);
+  const failure = new Error(`agentapi send-message ${uncertain ? 'completion is unconfirmed' : 'failed'}: ${summary}`);
+  if (uncertain) failure.deliveryUncertain = true;
+  return failure;
 }
 
 export function validateConversationId(id) {
@@ -122,6 +196,35 @@ async function inspectParentProcess(pid, platform, env) {
   return { exe, cwd, command, conversationId: conversationFromFiles(files, env) };
 }
 
+async function parentPidOf(pid, platform) {
+  try {
+    if (platform === 'linux') {
+      const status = await fs.promises.readFile(`/proc/${pid}/status`, 'utf8');
+      return Number(status.match(/^PPid:\s*(\d+)$/m)?.[1]);
+    }
+    const { stdout } = await execFileAsync('ps', ['-o', 'ppid=', '-p', String(pid)], { timeout: 3000 });
+    return Number(stdout.trim());
+  } catch {
+    return undefined;
+  }
+}
+
+const isNativeAgy = (info) => typeof info.exe === 'string' && path.isAbsolute(info.exe) && AGY_PROC_RE.test(info.exe);
+
+/** A command hook may have a shell parent. Walk only its own bounded ancestry. */
+export async function findNativeHost({ ppid = process.ppid, platform = process.platform, env = process.env,
+  inspect = inspectParentProcess, parentOf = parentPidOf } = {}) {
+  const seen = new Set();
+  let pid = ppid;
+  for (let depth = 0; depth < 8 && Number.isSafeInteger(pid) && pid > 1 && !seen.has(pid); depth++) {
+    seen.add(pid);
+    const info = await inspect(pid, platform, env);
+    if (isNativeAgy(info)) return { ...info, pid };
+    pid = await parentOf(pid, platform);
+  }
+  return undefined;
+}
+
 /**
  * Returns true if the parent process looks like Antigravity (`agy`).
  */
@@ -156,8 +259,10 @@ export function fallbackConversationInfo(preferredCwd) {
  * Inspect the Antigravity process that started this bridge.
  */
 export async function inspectHost({ ppid = process.ppid, platform = process.platform, env = process.env } = {}) {
-  const agentApiBin = defaultAgentApiBin(env);
-  const explicitId = env.AGY_CONVERSATION_ID === undefined ? undefined : validateConversationId(env.AGY_CONVERSATION_ID);
+  const explicitIds = [env.AGY_CONVERSATION_ID, env.ANTIGRAVITY_CONVERSATION_ID]
+    .filter((id) => id !== undefined).map(validateConversationId);
+  if (new Set(explicitIds).size > 1) throw new Error('Conflicting Antigravity conversation IDs in the environment.');
+  const explicitId = explicitIds[0];
   let info = {};
   try {
     info = await inspectParentProcess(ppid, platform, env);
@@ -165,6 +270,18 @@ export async function inspectHost({ ppid = process.ppid, platform = process.plat
     // Discovery failure must never select another conversation.
   }
 
+  const native = isNativeAgy(info) ? { ...info, pid: ppid } : await findNativeHost({ ppid, platform, env });
+  if (native) {
+    if (info.conversationId && native.conversationId && info.conversationId !== native.conversationId) {
+      throw new Error('Conflicting Antigravity presence identities in the host ancestry.');
+    }
+    info = { ...native, conversationId: native.conversationId || info.conversationId };
+  }
+
+  if (explicitId && info.conversationId && explicitId !== info.conversationId) {
+    throw new Error('AGY_CONVERSATION_ID conflicts with the Antigravity parent presence identity.');
+  }
+  const agentApiBin = await resolveAgentApiCommand({ env, parentExe: info.exe });
   const conversationId = explicitId || info.conversationId;
   let projectDir = env.AGY_PROJECT_DIR || info.cwd;
 
@@ -176,6 +293,7 @@ export async function inspectHost({ ppid = process.ppid, platform = process.plat
     agentApiBin,
     conversationId,
     projectDir: projectDir || process.cwd(),
+    ...(native && { hostPid: native.pid, hostProcStart: await readProcStart(native.pid, platform), hostExe: native.exe }),
   };
 }
 
@@ -195,7 +313,8 @@ export function conversationIdOf(meta, fallbackId) {
 export async function conversationCwd(agentApiBin, conversationId) {
   if (!CONV_ID_RE.test(conversationId ?? '')) return undefined;
   try {
-    const { stdout } = await execFileAsync(agentApiBin, ['get-conversation-metadata', conversationId], {
+    const command = agentApiCommand(agentApiBin);
+    const { stdout } = await execFileAsync(command.bin, [...command.args, 'get-conversation-metadata', conversationId], {
       timeout: 5000,
     });
     const parsed = JSON.parse(stdout);
@@ -216,6 +335,7 @@ export async function conversationCwd(agentApiBin, conversationId) {
  */
 export async function queueMessage(agentApiBin, conversationId, text, title = 'Claude Code') {
   const id = validateConversationId(conversationId);
+  const command = agentApiCommand(agentApiBin);
   if (typeof text !== 'string' || !text.trim() || text.includes('\0') || Buffer.byteLength(text) > MAX_PUSH_CHARS) {
     throw new Error('Antigravity push text must be nonempty, contain no NUL, and fit the 100,000-byte argument limit.');
   }
@@ -227,27 +347,20 @@ export async function queueMessage(agentApiBin, conversationId, text, title = 'C
   }
   let stdout;
   try {
-    ({ stdout } = await execFileAsync(agentApiBin, ['send-message', `--title=${title}`, id, text], {
+    ({ stdout } = await execFileAsync(command.bin, [...command.args, 'send-message', `--title=${title}`, id, text], {
       timeout: QUEUE_TIMEOUT_MS,
       maxBuffer: 1024 * 1024,
     }));
   } catch (err) {
     const uncertain = Boolean(err.killed || err.signal || err.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER');
     // execFile's default error message contains argv, including the private message.
-    const detail = String(err.stderr || err.code || 'command exited unsuccessfully').trim().split('\n').slice(-3).join(' ').slice(0, 512);
-    const failure = new Error(`agentapi send-message ${uncertain ? 'completion is unconfirmed' : 'failed'}: ${detail}`);
-    if (uncertain) failure.deliveryUncertain = true;
-    throw failure;
+    const detail = reportedFailure(err.stdout) ?? (err.stderr || err.code || 'command exited unsuccessfully');
+    throw pushFailure(detail, text, uncertain);
   }
   // Some agentapi versions report a structured failure without a nonzero exit.
-  let result;
-  try { result = JSON.parse(stdout); } catch { /* Plain-text success remains compatible. */ }
-  for (const value of [result, result?.response]) {
-    if (value && (value.error || value.ok === false || value.success === false)) {
-      const detail = value.error?.message ?? value.error ?? value.message ?? 'command reported failure';
-      throw new Error(`agentapi send-message failed: ${String(detail).slice(0, 512)}`);
-    }
-  }
+  // Plain-text success remains compatible.
+  const detail = reportedFailure(stdout);
+  if (detail !== undefined) throw pushFailure(detail, text);
 }
 
 export { formatPush } from './message.mjs';

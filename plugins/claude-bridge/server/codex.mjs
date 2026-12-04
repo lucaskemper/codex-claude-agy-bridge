@@ -8,6 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
+import { readProcStart } from './peer.mjs';
 
 const execFileAsync = promisify(execFile);
 
@@ -46,15 +47,27 @@ async function processInfo(pid, platform) {
  */
 export async function inspectHost({ ppid = process.ppid, platform = process.platform, env = process.env } = {}) {
   let info = {};
-  try {
-    info = await processInfo(ppid, platform);
-  } catch {
-    // fall back to defaults below
+  let pid = ppid;
+  let nativePid;
+  const seen = new Set();
+  for (let n = 0; n < 6 && pid > 1 && !seen.has(pid); n++) {
+    seen.add(pid);
+    try {
+      info = await processInfo(pid, platform);
+      if (typeof info.exe === 'string' && path.isAbsolute(info.exe) && path.basename(info.exe) === 'codex') { nativePid = pid; break; }
+      if (platform === 'linux') {
+        const stat = await fs.promises.readFile(`/proc/${pid}/stat`, 'utf8');
+        pid = Number(stat.slice(stat.lastIndexOf(')') + 2).split(' ')[1]);
+      } else {
+        pid = Number((await execFileAsync('ps', ['-o', 'ppid=', '-p', String(pid)], { timeout: 2000 })).stdout.trim());
+      }
+    } catch { break; }
   }
-  const isCodex = typeof info.exe === 'string' && path.isAbsolute(info.exe) && path.basename(info.exe) === 'codex';
+  const isCodex = Boolean(nativePid);
   return {
     codexBin: env.CODEX_CLI_PATH || (isCodex ? info.exe : 'codex'),
     projectDir: isCodex && !/\sapp-server(\s|$)/.test(info.command ?? '') ? info.cwd : undefined,
+    ...(nativePid && { nativePid, nativeStart: await readProcStart(nativePid, platform).catch(() => undefined) }),
   };
 }
 

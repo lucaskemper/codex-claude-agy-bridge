@@ -16,12 +16,19 @@ function privateDirectory(dir, label = 'Inbox') {
   }
 }
 
-function checkedFile(file, maxBytes, label = 'Inbox') {
+function checkedFile(file, maxBytes, label = 'Inbox', { releasedLockIsMissing = false } = {}) {
   // NONBLOCK prevents a malformed FIFO/device at this path from hanging startup
   // before fstat can reject it. NOFOLLOW rejects a symlink at the final component.
   const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK | NOFOLLOW);
   try {
     const s = fs.fstatSync(fd);
+    // A contender may release its unique lock after our open() but before fstat().
+    // That unlinked inode is normal disappearance, not an unsafe replacement.
+    if (releasedLockIsMissing && s.nlink === 0) {
+      const error = new Error(`Owner lock was released: ${file}`);
+      error.code = 'ENOENT';
+      throw error;
+    }
     if (!s.isFile() || s.nlink !== 1 || (uid() !== undefined && s.uid !== uid()) || (s.mode & 0o077)) {
       throw new Error(`${label} file must be an owned, private regular file (0600): ${file}`);
     }
@@ -89,7 +96,7 @@ export function acquireLocalOwnership(file, { label = 'Inbox' } = {}) {
       if (!Number.isSafeInteger(pid) || pid < 1) throw new Error(`Invalid ${label.toLowerCase()} lock owner: ${name}`);
       const candidate = path.join(dir, name);
       try {
-        checkedFile(candidate, 1024, label);
+        checkedFile(candidate, 1024, label, { releasedLockIsMissing: true });
       } catch (err) {
         if (err.code === 'ENOENT') continue; // another contender closed/pruned it
         throw err;

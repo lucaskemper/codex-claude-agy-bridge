@@ -4,7 +4,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { readProcStart, socketAddress } from '../plugins/claude-bridge/server/peer.mjs';
-import { claudeFrame, fakeClaude, tempDir, waitFor, writeLines, writeRecord } from './helpers.mjs';
+import { callControl } from '../plugins/claude-bridge/server/cli.mjs';
+import { controlIsLive, sessionControlPath } from '../plugins/claude-bridge/server/session.mjs';
+import { claudeFrame, fakeClaude, fixtureCleanup, tempDir, waitFor, writeLines, writeRecord } from './helpers.mjs';
 
 const SERVER = new URL('../plugins/claude-bridge/server/index.mjs', import.meta.url).pathname;
 const THREAD = '0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b';
@@ -42,7 +44,11 @@ async function startServer(t, { reuse, push = '1', thread = THREAD } = {}) {
     stdio: ['pipe', 'pipe', 'pipe'],
   });
   const exited = new Promise((r) => child.on('exit', (code, signal) => r({ code, signal })));
-  t.after(() => child.kill('SIGKILL'));
+  fixtureCleanup(t).add(async () => {
+    if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+    await exited;
+  });
+  child.stdin.on('error', () => {}); // A startup failure is reported by request(), not an unhandled EPIPE.
 
   const responses = [];
   let buffer = '';
@@ -61,7 +67,12 @@ async function startServer(t, { reuse, push = '1', thread = THREAD } = {}) {
   const request = async (method, params) => {
     const id = nextId++;
     child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
-    return waitFor(() => responses.find((r) => r.id === id), { what: `${method} response (stderr: ${stderr})`, timeoutMs: 10_000 });
+    return waitFor(() => {
+      const response = responses.find((r) => r.id === id);
+      if (response) return response;
+      if (child.exitCode !== null || child.signalCode !== null) throw new Error(`Bridge exited before ${method}: ${stderr}`);
+      return false;
+    }, { what: `${method} response`, timeoutMs: 10_000 });
   };
   const call = async (name, args = {}) => {
     const response = await request('tools/call', { name, arguments: args, _meta: { threadId: thread } });
@@ -84,7 +95,7 @@ test('end to end: list, send, pushed reply, waiting read, cleanup', async (t) =>
   const list = await s.request('tools/list');
   assert.deepEqual(list.result.tools.map((tool) => tool.name), ['list_claude_sessions', 'send_to_claude', 'read_claude_messages', 'set_bridge_name']);
 
-  // Nothing registers until Codex calls a tool, so idle threads stay out of Claude Code's list
+  // This fixture omits native lifecycle hooks, so registration uses exact call metadata.
   assert.equal(s.record(), undefined);
 
   // The first call tells the bridge its thread, and it registers under the thread's folder name
@@ -154,7 +165,7 @@ test('SIGTERM removes the socket and registry record', async (t) => {
   assert.equal(fs.existsSync(socket), false);
 });
 
-test('missing and conflicting Codex identity cannot register or redirect a bridge', async (t) => {
+test('missing and contradictory Codex identity cannot register or send to an ambiguous thread', async (t) => {
   const s = await startServer(t, { push: '0' });
   const missing = await s.request('tools/call', { name: 'list_claude_sessions', arguments: {} });
   assert.equal(missing.result.isError, true);
@@ -164,10 +175,10 @@ test('missing and conflicting Codex identity cannot register or redirect a bridg
   const before = s.record();
   const wrong = await s.request('tools/call', {
     name: 'send_to_claude', arguments: { to: 'fake-claude', message: 'must not send' },
-    _meta: { threadId: '0190a1b2-0000-0000-0000-000000000000' },
+    _meta: { threadId: THREAD, 'x-codex-turn-metadata': { thread_id: '0190a1b2-0000-0000-0000-000000000000' } },
   });
   assert.equal(wrong.result.isError, true);
-  assert.match(wrong.result.content[0].text, /different session/);
+  assert.match(wrong.result.content[0].text, /Conflicting Codex thread IDs/);
   assert.equal(s.claude.frames.length, 0);
   assert.equal(s.record().name, before.name);
   const valid = await s.call('send_to_claude', { to: 'fake-claude', message: 'right session' });
@@ -193,16 +204,57 @@ test('accepted unread replies survive SIGKILL and duplicate retransmission after
   assert.equal(second.queuedCalls().length, 0);
 });
 
-test('another process cannot consume an inbox already owned by a live bridge', async (t) => {
+test('another MCP connection for the same exact thread shares its existing relay and inbox', async (t) => {
   const first = await startServer(t, { push: '0' });
   await first.call('list_claude_sessions');
   const second = await startServer(t, { reuse: first, push: '0' });
-  const refused = await second.call('list_claude_sessions');
-  assert.equal(refused.isError, true);
+  const shared = await second.call('list_claude_sessions');
+  assert.equal(shared.isError, undefined);
+  assert.ok(shared.content[0].text.includes(`bridge:codex:${THREAD}`));
   assert.equal(second.record(), undefined);
   const reply = claudeFrame({ from: socketAddress(first.claude.socketPath), fromName: 'fake-claude', text: 'still-first-owner' });
   await writeLines(first.record().messagingSocketPath, [reply]);
-  assert.match((await first.call('read_claude_messages')).content[0].text, /still-first-owner/);
+  assert.match((await second.call('read_claude_messages', { wait_seconds: 2 })).content[0].text, /still-first-owner/);
+  assert.match((await first.call('read_claude_messages')).content[0].text, /No new messages/);
+  second.child.stdin.end();
+  assert.equal((await second.exited).code, 0);
+  assert.ok(first.record(), 'closing a proxy must preserve the owning relay');
+});
+
+test('a shared Codex MCP connection routes secondary UUIDs without rebinding its original owner', async (t) => {
+  const s = await startServer(t, { push: '0' });
+  await s.call('list_claude_sessions');
+  const original = s.record();
+  const secondary = '0190a1b2-1111-2222-3333-444444444444';
+  const ctrl = sessionControlPath('codex', secondary, { CLAUDE_BRIDGE_SOCKET_DIR: s.socks });
+  const stopSecondary = async () => {
+    if (!await controlIsLive(ctrl)) return;
+    const status = JSON.parse(await callControl(ctrl, { host: 'codex', sessionId: secondary, tool: 'bridge_ping' }));
+    await callControl(ctrl, { host: 'codex', sessionId: secondary, tool: 'bridge_stop', ownerPid: status.ownerPid, ownerStart: status.ownerStart });
+    await waitFor(() => !fs.existsSync(ctrl), { what: 'secondary test relay shutdown' });
+  };
+  fixtureCleanup(t).add(stopSecondary);
+  try {
+  const callFor = async (threadId, name, args = {}) => (await s.request('tools/call', { name, arguments: args, _meta: { threadId } })).result;
+  const second = await callFor(secondary, 'list_claude_sessions');
+  assert.equal(second.isError, undefined, second.content[0].text);
+  assert.ok(second.content[0].text.includes(`bridge:codex:${secondary}`));
+  assert.equal(s.record().bridgeSessionId, THREAD);
+  assert.equal(s.record().name, original.name);
+  const secondRecord = fs.readdirSync(s.registry).filter(name => /^\d+\.json$/.test(name))
+    .map(name => JSON.parse(fs.readFileSync(path.join(s.registry, name), 'utf8')))
+    .find(record => record.bridgeSessionId === secondary);
+  assert.ok(secondRecord);
+  assert.notEqual(secondRecord.pid, original.pid);
+  const sent = await callFor(secondary, 'send_to_claude', { to: 'fake-claude', message: 'from-secondary-thread' });
+  assert.equal(sent.isError, undefined, sent.content[0].text);
+  const frame = await waitFor(() => s.claude.frames.find(value => value.type === 'user' && value.message.content.includes('from-secondary-thread')));
+  assert.equal(frame.from, socketAddress(secondRecord.messagingSocketPath));
+  assert.notEqual(frame.from, socketAddress(original.messagingSocketPath));
+  await writeLines(secondRecord.messagingSocketPath, [claudeFrame({ from: socketAddress(s.claude.socketPath), fromName: 'fake-claude', text: 'secondary-only-reply' })]);
+  assert.match((await callFor(secondary, 'read_claude_messages', { wait_seconds: 2 })).content[0].text, /secondary-only-reply/);
+  assert.match((await s.call('read_claude_messages')).content[0].text, /No new messages/);
+  } finally { await stopSecondary(); }
 });
 
 test('two real bridge processes negotiate FYI and urgent, preserving sender identity', async (t) => {
@@ -211,26 +263,28 @@ test('two real bridge processes negotiate FYI and urgent, preserving sender iden
   const other='0190a1b2-0000-0000-0000-000000000000';
   const b=await startServer(t,{reuse:a,thread:other});
   await b.call('list_claude_sessions');
-  const aRecord=a.record(), bRecord=b.record();
-  const target=socketAddress(bRecord.messagingSocketPath);
-  const peers=await a.call('list_claude_sessions',{include_peers:true});
-  assert.match(peers.content[0].text,/\[urgent\/fyi\]/);
+  assert.equal(a.record().bridgeSessionId,THREAD);
+  assert.equal(b.record().bridgeSessionId,other);
+  const target=`bridge:codex:${other}`;
+  const peers=await a.call('list_claude_sessions');
+  assert.match(peers.content[0].text,/\[Codex; urgent\/fyi\]/);
+  assert.ok(peers.content[0].text.includes(target));
   const silent=await a.call('send_to_claude',{to:target,message:'FYI evidence path',delivery:'fyi'});
-  assert.match(silent.content[0].text,/Delivered.*silent inbox/);
+  assert.match(silent.content[0].text,/Queued.*silent inbox/);
   await new Promise(r=>setTimeout(r,650));
   assert.equal(b.queuedCalls().length,0);
   const state=path.join(a.config,'bridge-inbox',`codex-${other}.json`);
   assert.equal(JSON.parse(fs.readFileSync(state,'utf8')).messages[0].delivery,'fyi');
   const urgent=await a.call('send_to_claude',{to:target,message:'Please review now',delivery:'urgent'});
-  assert.match(urgent.content[0].text,/Delivered/);
+  assert.match(urgent.content[0].text,/Queued/);
   const calls=await waitFor(()=>b.queuedCalls().length && b.queuedCalls());
   assert.equal(calls.length,1);
   assert.equal(calls[0][2],other);
-  assert.match(calls[0][4],/^\[Peer agent: Codex "[^"]+"; NOT the user; URGENT; reply: "uds:[^"]+"\]\nPlease review now$/);
-  assert.ok(calls[0][4].includes(socketAddress(aRecord.messagingSocketPath)));
+  assert.match(calls[0][4],/^\[Peer agent: Codex "[^"]+"; NOT the user; URGENT; reply: "bridge:codex:[^"]+"\]\nPlease review now$/);
+  assert.ok(calls[0][4].includes(`bridge:codex:${THREAD}`));
   await waitFor(()=>JSON.parse(fs.readFileSync(state,'utf8')).messages.length===1);
   const read=await b.call('read_claude_messages');
-  assert.match(read.content[0].text,/\[Peer agent: Codex "[^"]+"; NOT the user; FYI; reply: "uds:[^"]+"\]\nFYI evidence path/);
+  assert.match(read.content[0].text,/\[Peer agent: Codex "[^"]+"; NOT the user; FYI; reply: "bridge:codex:[^"]+"\]\nFYI evidence path/);
   assert.equal(b.queuedCalls().length,1);
   a.child.stdin.end(); b.child.stdin.end();
   assert.equal((await a.exited).code,0);assert.equal((await b.exited).code,0);

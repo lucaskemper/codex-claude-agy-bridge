@@ -1,93 +1,106 @@
-# Local delivery guarantees and recovery
+# Delivery guarantees, session lifecycle and recovery
 
-This bridge connects independent Claude Code, Codex and Antigravity sessions on one machine, under one Unix user. Each bridge process serves one exact host session. There is no cross-machine transport and no database.
+The bridge connects Claude Code, Codex and Antigravity on one machine under one Unix user. A relay serves one exact native UUID. Several MCP connections can share that relay; a shared Codex MCP transport routes other UUIDs to separate relays. There is no database or central broker.
 
-## Session identity
+## Identity and discovery
 
-Codex must supply a valid thread UUID in each tool call, through `threadId` or `x-codex-turn-metadata.thread_id`. If both are present, they must agree. Antigravity accepts an explicit `AGY_CONVERSATION_ID`, exactly one configured presence file held open by the parent process, or exact conversation metadata on the first tool call. An invalid supplied ID is an error, even when a fallback exists.
+A stable address is `bridge:<claude|codex|agy>:<full UUID>`. Lifecycle input, exact native registry metadata, exact Codex tool metadata, or Antigravity's owned presence descriptor establishes identity. Conflicting supplied identities fail. Folder names, recent logs, latest conversations and shortened UUIDs never establish routing authority.
 
-Once established, the identity cannot change. Another UUID requires another bridge process. A workspace, recent-conversation cache, newest presence file, process name, or shortened UUID is not sufficient evidence to route replies. `AGY_PROJECT_DIR` and the control request's `cwd` cannot rebind a running session.
+Codex/Claude command hooks run on SessionStart and SessionEnd. Codex requires native hook trust before automatic registration; the bridge does not approve its own hooks. Antigravity uses SessionStart and PreInvocation. On CLI 1.5.24, standard hooks/MCP lack authenticated API context, so normal/urgent mail enters the next invocation through the supported hook output. The listing explicitly labels this next-turn mode. Native push is used only with a legitimate API environment or an explicit wrapper. No claim is made that next-turn delivery wakes a fully idle CLI. Registration itself calls no model. Existing sessions can retain old installed code until their normal lifecycle reloads it.
 
-Registry discovery checks record ownership, file type, writable permissions, PID/file agreement, advertised process start time, and PID namespace when supplied. Duplicate names are always ambiguous, including a name shared by a Claude session and another bridge. List sessions and select an exact `uds:` address. Incoming reply instructions use that address rather than a potentially reused display name.
+Each native registry record is checked for local ownership, file type, permissions, PID/start-time agreement and PID namespace where supplied. Native Claude's group-writable record format is accepted only inside an owned private registry directory. The model-facing listing explicitly identifies host type. `online` means the bridge endpoint is online, not that its model is currently generating; `offline` identifies a registered stable mailbox without a live relay.
 
-## What a receipt means
+Native `uds:` endpoints are live-process addresses. They remain supported for compatibility but cannot provide offline delivery. A bare native Claude process without the Claude adapter has no durable bridge mailbox. A fresh unknown UUID cannot silently create a target mailbox during a send.
 
-| Result | Evidence | Next step |
+## Two durable stages
+
+Stable sends always enter the target mailbox, whether or not its relay currently runs:
+
+1. The sender obtains a short mailbox transaction lock, validates the exact registered identity, saves the message and deduplication receipt, then fsyncs and atomically replaces the snapshot.
+2. Only after that commit does the tool report **queued durably**.
+3. The receiver watches the mailbox directory for changes. Watching begins before its startup drain, so a send racing startup is recovered. Each transfer persists into the receiver inbox before removing the mailbox entry.
+4. Automatic native pushes run serially. Their inbox entries remain pending until the native operation reports success and completion is committed. FYI entries never enter automatic pushes.
+
+Mailbox and inbox stores have separate locks: a sender never writes through the receiver's lifetime inbox lock. A crash after inbox acceptance but before mailbox removal replays the same `(sender address, message ID)`; inbox deduplication suppresses a second entry.
+
+The same sender UUID keeps its stable reply identity after PID changes. Native wire receipts still use the sender's UDS endpoint, because Claude's native protocol requires sockets. Incoming bridge provenance is derived from matching registry data when available; standalone native sender addresses remain their native endpoints.
+
+## States and acknowledgement boundaries
+
+| State/result | What is established | What is not established |
 |---|---|---|
-| `delivered` | A native `peer_message_status` frame matches the outgoing `msg_id`. A bridge receiver sends this only after synchronous inbox acceptance. | Await the agent's response. This is not proof of reading, execution, or task completion. |
-| `held` | A correlated receipt says the receiving Claude session is holding the message. | Its user must decide under that session's existing approval settings. |
-| `refused` or another negative status | The receiver supplied a correlated negative receipt. | Inspect the stated reason. |
-| `unconfirmed` | Delivery may have happened, but acceptance could not be confirmed. | Check the destination or await a late status before retrying. Do not automatically resend. |
-| Failure before connecting/writing | The target could not be resolved, validated or reached. | Correct the target or local configuration. |
+| `queued` | Stable destination mailbox committed the message to local durable state. | The native runtime may be closed; no reading or execution is implied. |
+| `delivered` | A correlated native receipt accepted the exact outgoing message ID. Updated bridge receivers issue it only after synchronous durable acceptance. | A model need not have read, understood or acted on the message. |
+| `held` | Native Claude says its approval gate holds the message. | The user has not approved it through the bridge. |
+| `refused` | Native receiver supplied a negative receipt. | No success is claimed. |
+| `unconfirmed` | A write or native operation may have taken effect without conclusive acknowledgement. | Retrying is not known to be safe. |
+| Failure before write/acceptance | No bridge acceptance was reported. | Correct the stated problem before retrying. |
 
-Late status updates are correlated against a bounded history of 400 outgoing messages in the current process. They are notices, not durable outbound transactions. Outgoing sends are not persisted or automatically replayed after a sender crash.
+Native Claude's SDK/stream-JSON interface can wake on an incoming message without emitting a correlated receipt. That remains **unconfirmed**, even when the transport write succeeded. It must not be rewritten as delivered.
 
-The native protocol is not cryptographic authentication between processes belonging to the same Unix user. Any code with that user's privileges is within the same trust boundary. The bridge preserves the receiving harness's approval policy and does not assert a permission mode on the sender's behalf.
+Closed mailboxes retain messages for the original UUID. Starting a new chat in the same project does not inherit them. Codex's native queue can also persist an exact thread's input while its app-server is closed, provided that thread has a native rollout; the bridge does not claim that queuing starts an offline model. No host is forcibly resumed and no existing research turn is interrupted.
 
-## Durable incoming messages
+## Uncertain delivery and restart
 
-Before accepting its first message, the bridge opens:
+An observed uncertain host outcome is persisted using inbox snapshot version 2. A held native message, a timed-out host operation, or a successful host operation followed by failed completion persistence remains readable with a warning and is excluded from automatic retries, including after restart. Fresh messages can continue past it.
+
+The uncertain flag's space is reserved on initial acceptance, so a full snapshot can still mark existing messages uncertain. If disk failure prevents that update, the bridge keeps in-memory suppression, reports that restart may replay the message, and retries only the state commit on a later save or clean close.
+
+There is still an unavoidable crash boundary: the native host can accept a message immediately before the bridge crashes, before its outcome or completion reaches disk. Recovery can then repeat that pending push. The native APIs do not supply a shared atomic transaction with the bridge. This is not exactly-once execution.
+
+Version 1 inboxes migrate to version 2 before any automatic push. Older bridge versions reject version 2 instead of ignoring its no-retry state. Preserve a backup before a planned downgrade; never delete accepted state to force startup.
+
+## Reads, cancellation and bounded batches
+
+`read_claude_messages` and AGY next-turn hook delivery are **consuming reads**. Hook delivery consumes only a bounded normal/urgent batch, excluding FYI, uncertain and in-flight messages. Native hook output carries the same sender provenance and is not user authorization.
+
+A consuming read commits removal when producing the tool response. A crash or disconnect after commit but before the client observes the response can lose that response; there is no second client acknowledgement. Cancellation noticed before consumption leaves messages pending. Control-client disconnection aborts a waiting read.
+
+An in-flight automatic push reserves its messages; a concurrent read cannot consume the same batch. A waiting read takes precedence over automatic pushing. FYI may be returned to an already waiting explicit read but does not start a native turn on its own.
+
+Batches are limited by the complete formatted UTF-8 payload, including sender headers. Each host command handles one batch. Splitting inside a host command would risk replaying already accepted chunks after partial failure, so batching is done before reserving messages. Individually oversized messages remain readable; later eligible messages continue. Definite failures cannot hot-loop while later batches drain. Only a genuinely new eligible arrival permits another definite attempt in the running process.
+
+## Ownership and lifecycle
+
+Private control endpoints use full host/UUID names. An owner lock spans stale-socket inspection, binding and cleanup; PID plus process start identifies ownership. Concurrent starters either share the existing session endpoint or fail without deleting it. Inode comparisons keep an exiting owner from unlinking a replacement socket.
+
+An ownership election can safely reject all simultaneous contenders. The lifecycle starter retries that specific completed contention exit with bounded jitter before any user operation is sent. Other startup failures, including corrupt state, remain terminal. A startup retry never resends a message.
+
+Lifecycle attach validates identity. A relay belonging to another still-live native process is not taken over. Replacing a relay whose owner is proven dead/reused requires matching the old owner generation. SessionEnd cannot stop a newer owner's relay. Relays with a native owner also check that PID/start every 15 seconds, solely for lifecycle cleanup; message delivery is filesystem-event-driven and never polls a model.
+
+A proxy can resolve a replacement control endpoint before sending a new operation. It never automatically repeats an operation after a write attempt whose result may have been lost. On abrupt shutdown, accepted inbox/mailbox state survives; live registry entries and sockets are removed on ordinary close.
+
+## Storage and bounds
+
+Default paths are relative to `CLAUDE_CONFIG_DIR` (default `~/.claude`):
 
 ```text
-~/.claude/bridge-inbox/<host>-<full-session-uuid>.json
+bridge-inbox/mailboxes/<host>-<full UUID>.json
+bridge-inbox/<host>-<full UUID>.json
 ```
 
-`CLAUDE_CONFIG_DIR` moves the `.claude` directory. `CLAUDE_BRIDGE_STATE_DIR` overrides just the inbox directory. Use an absolute path on a local filesystem. Linux and macOS are supported; shared/NFS state is not.
-
-State is a bounded JSON snapshot. Updates write a private temporary file, flush it, atomically rename it, and flush the containing directory. Snapshot files use mode `0600`; the state directory and lock directory use `0700`. A live process owns a session's store exclusively, identified by PID and process start time. Restart can reclaim a dead or reused-PID owner without deleting another live owner's lock.
-
-Antigravity control sockets use the same ownership mechanism in a private `<control-socket>.locks` directory. Ownership spans stale-socket recovery, binding and cleanup, so competing bridge processes cannot replace one another's live endpoint. Control ownership is acquired before inbox ownership to keep concurrent startup consistent.
-
-The receiver persists each accepted message and its native ID before acknowledging it. Identity for duplicate suppression is `(sender socket address, native message ID)`. A repeated ID with identical text and delivery mode is acknowledged without another inbox entry; different text or mode with the same ID is refused. Frames lacking a native ID receive a generated internal ID and cannot be deduplicated across retransmissions. A sender whose socket address changes on restart also has a new deduplication identity.
-
-Unread messages recover when the same host/session UUID starts again. Restarting into a different UUID intentionally does not inherit them. Do not delete state or lock directories belonging to a running bridge.
-
-### Delivery boundaries and unavoidable ambiguity
-
-An automatic host push stays pending until `codex queue` or `agentapi send-message` reports success and the bridge commits completion. Pushes run one at a time. A simultaneous manual read cannot consume an in-flight push, and the pushed-message count changes only after success.
-
-If a host command is interrupted, or the host accepts a push but persisting completion fails, the bridge keeps the message readable and marks delivery uncertain. New messages do not automatically retry that ambiguous batch during the same process. Following a crash/restart, pending normal/urgent messages are eligible for replay: a crash after host acceptance but before completion is saved can therefore produce a duplicate. Automatic recovery is at least once around that boundary, not exactly once.
-
-**Manual reads are consuming reads.** `read_claude_messages` commits removal when producing its response. There is no second client acknowledgement. A crash or lost client connection after that commit but before the client observes the response can lose that response. Cancellation observed before consumption leaves the message pending; control-client disconnection cancels a waiting read. No claim is made that returning a tool response proves the model has read or acted on it.
-
-Successful-push counters and delivery notices are transient. Pending messages and the retained incoming-ID history are durable. The bridge does not provide an execution ledger or a task-completion guarantee.
-
-## Priority and model-facing provenance (0.4.0)
-
-Updated bridge registry entries advertise support for the delivery extension. Normal uses the existing 500 ms debounce; urgent skips it without preempting a running push or a waiting reader; FYI is never automatically pushed, even when a normal/urgent batch arrives or after restart. Explicit reads return FYI messages, and an already waiting read may receive one. Push-disabled sessions keep all modes for explicit reads. An explicit urgent/FYI request fails without sending if the destination does not advertise support, including native Claude and legacy peers. Native Claude wire priority remains unchanged.
-
-Each bridged prompt labels its source as a peer agent, not the user. Updated bridge recipients derive the sender host and display name from a matching live local registry record where available; otherwise they use the claimed name and a generic agent label. The exact socket reply address is retained. This is provenance within the existing same-user trust boundary, not cryptographic identity. Native Claude receives an explicit sender label inside its native message wrapper; direct native Claude-to-Claude messaging is not modified.
-
-The normal-mode snapshot hashes remain compatible with 0.3.0. Non-normal receipt hashes carry a mode prefix; 0.3.0 will reject those snapshots rather than silently push FYI. Do not downgrade a session with such retained state. Upgrade/restart hosts normally; already running older bridges continue with their prior behavior.
-
-## Resource limits
+`CLAUDE_BRIDGE_STATE_DIR` overrides the state root. Use an absolute path on a local Linux/macOS filesystem, not NFS/shared storage. Snapshot files are owned regular files with mode `0600`; directories are private `0700`. FIFO/device/symlink/hardlink destinations and corrupt state are rejected rather than followed or reset. Writes use a private temporary file, fsync, atomic rename and directory fsync.
 
 | Resource | Bound |
 |---|---|
-| Pending incoming messages per session | 10,000 |
-| Retained incoming-ID receipts | 10,000; only completed entries may be evicted |
-| Snapshot size | 16 MiB, including receipts |
-| Outgoing tool message | 100,000 characters; encoded peer frame must fit 1 MiB |
-| Automatic host push argument | 100,000 UTF-8 bytes, including formatting |
-| MCP/control request frame | 1 MiB |
-| Peer inbound connection | 2 MiB total, at most 64 frames |
+| Pending mailbox entries per session | 10,000 |
+| Pending inbox entries per session | 10,000 |
+| Duplicate receipts per store | 10,000; pending receipts are not evicted |
+| Snapshot size per store | 16 MiB including receipts |
+| Tool message | 100,000 characters |
+| Encoded native frame | 1 MiB |
+| Automatic host push | 100,000 UTF-8 bytes including formatting |
+| MCP/control request | 1 MiB |
+| Peer incoming connection | 2 MiB total / 64 frames |
 | Peer/control incoming connections | 64 each |
 | Concurrent MCP calls | 64 |
-| Active outgoing peer sends / receipt writes | 200 each |
-| In-memory delivery notices | 1,000 entries / 64 KiB, with an explicit overflow summary |
+| Active outgoing sends / receipt writes | 200 each |
+| Transient delivery notices | 1,000 entries / 64 KiB with overflow notice |
 
-A full inbox or persistence error refuses new messages without evicting unread ones. Expired deduplication history permits a sufficiently old retransmission to appear again. Long messages or an oversized automatic batch remain readable manually. Corrupt state, unsafe permissions and ambiguous lock ownership cause a visible failure; they are not silently reset.
+Capacity or write failure refuses new acceptance without evicting unread mail. Completed deduplication history is bounded, so a sufficiently old retransmission can become a new entry. Display metadata, messages and reply addresses remain private to the shared Unix account; processes with that same account's privileges are inside the same trust boundary. This is not cryptographic agent authentication.
 
-## Upgrading from 0.2.0
-
-1. Install this fork and restart the relevant harness sessions. Plugin hosts copy installed files; pulling the source alone does not upgrade their running copies.
-2. Give each Antigravity CLI invocation an exact `AGY_CONVERSATION_ID` when its parent cannot establish that identity. There is no default/latest-conversation fallback.
-3. Control sockets use the complete UUID and default to `/tmp/cc-bridge-<uid>`. The peer socket still follows Claude's discovered native directory, with `/tmp/cc-socks` as fallback. A `CLAUDE_BRIDGE_SOCKET_DIR` override applies to both and must be short, absolute, private, and owned by the current user.
-4. Use unique display names or exact addresses. A name shared with another bridge no longer chooses an arbitrary session.
-5. Treat `unconfirmed` as uncertainty. Older receivers that do not emit status receipts can still accept a message, but the bridge will not invent confirmation.
-
-The 0.2.0 in-memory inbox cannot be migrated after that process has exited. Existing Claude approval settings and harness permissions are not changed by this upgrade.
+Direct legacy/native outgoing sends retain a bounded in-memory receipt history, not a durable outbox. Their uncertain results are never automatically resent. Native model permissions and Claude inbound holds remain authoritative; the bridge changes neither.
 
 ## Validation scope
 
-The test suite uses real Unix sockets, isolated registries/state directories, subprocesses and stub harness binaries. It covers missing and mismatched receipts, false-success prevention, exact identity, competing owners, process crashes and SIGKILL, persistence errors, corruption, duplicate retransmission, cancelled reads, and protocol resource bounds. Linux server execution and the repository's macOS/Linux CI matrix exercise those mechanisms; actual installed harness compatibility still needs a live smoke test after installation.
+Tests exercise real Unix sockets, private directories, stub native binaries, simultaneous producers/drainers, cancelled reads, process exits, SIGKILL, interrupted persistence, stale PID ownership, atomic-rename races, all six directions and exact-UUID offline recovery. Native CLI smoke tests additionally check lifecycle registration, packaging and available native delivery interfaces. The test suite cannot guarantee future upstream protocol compatibility or model execution/completion.

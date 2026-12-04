@@ -1,8 +1,8 @@
 {
   "name": "codex-claude-agy-bridge",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "private": true,
-  "description": "Codex and Antigravity (agy) plugin: two-way chat with the Claude Code sessions on your computer.",
+  "description": "Durable local peer messaging between Codex, Claude Code and Antigravity sessions.",
   "type": "module",
   "license": "MIT",
   "repository": "github:lucaskemper/codex-claude-agy-bridge",

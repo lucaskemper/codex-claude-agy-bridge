@@ -11,16 +11,27 @@ import {
   conversationIdOf,
   fallbackConversationInfo,
   inspectHost,
+  findNativeHost,
+  canPush,
+  resolveAgentApiCommand,
   formatPush,
   queueMessage,
 } from '../plugins/claude-bridge/server/agy.mjs';
 import { readProcStart, socketAddress } from '../plugins/claude-bridge/server/peer.mjs';
 import { callControl } from '../plugins/claude-bridge/server/cli.mjs';
-import { claudeFrame, fakeClaude, tempDir, waitFor, writeLines, writeRecord } from './helpers.mjs';
+import { claudeFrame, fakeClaude, fixtureCleanup, tempDir, waitFor, writeLines, writeRecord } from './helpers.mjs';
 
 const SERVER = new URL('../plugins/claude-bridge/server/index.mjs', import.meta.url).pathname;
 const CLI = new URL('../plugins/claude-bridge/server/cli.mjs', import.meta.url).pathname;
 const CONV = '9ebce8fd-3281-4da0-9540-912b443d311d';
+
+test('native push requires authenticated API context or an explicit wrapper', () => {
+  assert.equal(canPush({}), false);
+  assert.equal(canPush({ ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:1234' }), false);
+  assert.equal(canPush({ ANTIGRAVITY_CSRF_TOKEN: 'test-token' }), false);
+  assert.equal(canPush({ ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:1234', ANTIGRAVITY_CSRF_TOKEN: 'test-token' }), true);
+  assert.equal(canPush({ AGENTAPI_BIN: '/configured/wrapper' }), true);
+});
 
 test('conversationIdOf rejects invalid and conflicting identities instead of silently falling back', () => {
   assert.equal(conversationIdOf({ conversationId: CONV }), CONV);
@@ -57,6 +68,8 @@ test('cached workspace and global presence locks never select a reply destinatio
   fs.rmSync(path.join(dataDir, 'presence'), { recursive: true });
   assert.equal((await inspectHost({ ppid: process.pid, env })).conversationId, undefined);
   assert.equal((await inspectHost({ ppid: process.pid, env: { ...env, AGY_CONVERSATION_ID: CONV } })).conversationId, CONV);
+  assert.equal((await inspectHost({ ppid: process.pid, env: { ...env, ANTIGRAVITY_CONVERSATION_ID: CONV } })).conversationId, CONV);
+  await assert.rejects(inspectHost({ ppid: process.pid, env: { ...env, AGY_CONVERSATION_ID: CONV, ANTIGRAVITY_CONVERSATION_ID: otherId } }), /Conflicting Antigravity conversation IDs/);
   await assert.rejects(inspectHost({ env: { ...env, AGY_CONVERSATION_ID: '../../bad' } }), /exact Antigravity conversation UUID/);
 });
 
@@ -75,8 +88,29 @@ test('parent discovery requires one open presence file in the configured data di
   assert.equal((await inspectHost({ ppid: process.pid, env })).conversationId, undefined);
   open(path.join(dir, 'presence', `${CONV}.lock`));
   assert.equal((await inspectHost({ ppid: process.pid, env })).conversationId, CONV);
+  await assert.rejects(inspectHost({ ppid: process.pid, env: { ...env, AGY_CONVERSATION_ID: otherId } }), /conflicts with.*parent presence/);
   open(path.join(dir, 'presence', `${otherId}.lock`));
   assert.equal((await inspectHost({ ppid: process.pid, env })).conversationId, undefined);
+});
+
+test('native host discovery follows only a bounded ancestry and selects the nearest AGY owner', async () => {
+  const visited = [];
+  const inspect = async (pid) => {
+    visited.push(pid);
+    return { exe: pid === 22 ? '/opt/agy.123.old (deleted)' : '/bin/sh', conversationId: pid === 22 ? CONV : undefined };
+  };
+  const found = await findNativeHost({ ppid: 24, inspect, parentOf: async (pid) => pid - 1 });
+  assert.equal(found.pid, 22);
+  assert.equal(found.conversationId, CONV);
+  assert.deepEqual(visited, [24, 23, 22]);
+
+  let calls = 0;
+  const noAgy = async () => { calls++; return { exe: '/bin/sh', command: 'echo /bin/agy' }; };
+  assert.equal(await findNativeHost({ ppid: 40, inspect: noAgy, parentOf: async (pid) => pid - 1 }), undefined);
+  assert.equal(calls, 8);
+  calls = 0;
+  assert.equal(await findNativeHost({ ppid: 40, inspect: noAgy, parentOf: async (pid) => pid }), undefined);
+  assert.equal(calls, 1);
 });
 
 test('control sockets use the complete validated conversation ID in a private user directory', (t) => {
@@ -108,6 +142,47 @@ test('conversationCwd resolves workspace URI from agentapi metadata', async (t) 
   );
   assert.equal(await conversationCwd(stub, CONV), '/work/My App');
   assert.equal(await conversationCwd(stub, 'not-a-uuid'), undefined);
+});
+
+test('native command discovery survives a deleted versioned AGY launcher and preserves explicit overrides', async (t) => {
+  const dir = tempDir(t);
+  const bin = path.join(dir, 'agy');
+  const calls = path.join(dir, 'calls.jsonl');
+  fs.writeFileSync(bin, `#!${process.execPath}
+const fs = require('fs');
+const args = process.argv.slice(2);
+fs.appendFileSync(${JSON.stringify(calls)}, JSON.stringify(args) + '\\n');
+if (args.join(' ') === 'agentapi --help') console.log(${JSON.stringify('Usage: agentapi <command>\nget-conversation-metadata\nsend-message')});
+else if (args[1] === 'get-conversation-metadata') console.log(JSON.stringify({ response: { conversationMetadata: { metadata: { workspaceUris: ['file:///work/native'] } } } }));
+`, { mode: 0o755 });
+  const env = { PATH: '', AGY_DATA_DIR: path.join(dir, 'data') };
+  const command = await resolveAgentApiCommand({ env, parentExe: path.join(dir, 'agy.123.old (deleted)') });
+  assert.deepEqual(command, { bin, args: ['agentapi'] });
+  assert.equal(await conversationCwd(command, CONV), '/work/native');
+  await queueMessage(command, CONV, 'Native delivery.');
+  assert.deepEqual(fs.readFileSync(calls, 'utf8').trim().split('\n').map(JSON.parse), [
+    ['agentapi', '--help'],
+    ['agentapi', 'get-conversation-metadata', CONV],
+    ['agentapi', 'send-message', '--title=Claude Code', CONV, 'Native delivery.'],
+  ]);
+  assert.equal(await resolveAgentApiCommand({ env: { ...env, AGENTAPI_BIN: '/explicit/missing' }, parentExe: bin }), '/explicit/missing');
+  assert.deepEqual(await resolveAgentApiCommand({ env: { ...env, AGY_CLI_PATH: '/explicit/agy' }, parentExe: bin }), { bin: '/explicit/agy', args: ['agentapi'] });
+});
+
+test('command discovery rejects an unrelated executable and never retries a failed native send', async (t) => {
+  const dir = tempDir(t);
+  const bin = path.join(dir, 'agy');
+  const calls = path.join(dir, 'calls');
+  fs.writeFileSync(bin, `#!${process.execPath}\nconsole.log('Some unrelated application');\n`, { mode: 0o755 });
+  const env = { PATH: dir, AGY_DATA_DIR: path.join(dir, 'data') };
+  assert.equal(await resolveAgentApiCommand({ env }), path.join(env.AGY_DATA_DIR, 'bin', 'agentapi'));
+  fs.writeFileSync(bin, `#!${process.execPath}\nrequire('fs').appendFileSync(${JSON.stringify(calls)}, 'x'); console.error('native reject'); process.exit(1);\n`);
+  await assert.rejects(queueMessage({ bin, args: ['agentapi'] }, CONV, 'private body'), /agentapi send-message failed: native reject/);
+  assert.equal(fs.readFileSync(calls, 'utf8'), 'x');
+  for (const invalid of [{ bin, args: ['--as-user'] }, { bin, args: 'agentapi' }, { bin: '', args: ['agentapi'] }, undefined]) {
+    await assert.rejects(queueMessage(invalid, CONV, 'private body'), /Invalid Antigravity agentapi command/);
+  }
+  assert.equal(fs.readFileSync(calls, 'utf8'), 'x');
 });
 
 test('queueMessage invokes agentapi send-message with title, conversationId, and text', async (t) => {
@@ -206,7 +281,11 @@ if (args[0] === 'get-conversation-metadata') {
 
   const child = spawn(process.execPath, [SERVER], { env, stdio: ['pipe', 'pipe', 'pipe'] });
   const exited = new Promise((r) => child.on('exit', (code, signal) => r({ code, signal })));
-  t.after(() => child.kill('SIGKILL'));
+  fixtureCleanup(t).add(async () => {
+    if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+    await exited;
+  });
+  child.stdin.on('error', () => {});
 
   const responses = [];
   let buffer = '';
@@ -243,7 +322,7 @@ if (args[0] === 'get-conversation-metadata') {
   return { child, exited, request, call, claude, pushedCalls, record, env, socks };
 }
 
-test('agy end to end: lazy register, send, agentapi push, cli control socket, cleanup', async (t) => {
+test('agy end to end: eager register, send, agentapi push, cli control socket, cleanup', async (t) => {
   const s = await startAgyServer(t);
 
   const init = await s.request('initialize', {
@@ -254,8 +333,9 @@ test('agy end to end: lazy register, send, agentapi push, cli control socket, cl
   assert.equal(init.result.serverInfo.name, 'claude-bridge');
   assert.match(init.result.instructions, /not the user/i);
 
-  // Nothing registers before the first tool call (keeps short-lived `agy -p` calls out of Claude's list)
-  assert.equal(s.record(), undefined);
+  // Exact native identity registers without any model tool call.
+  await waitFor(() => s.record(), { what: 'eager AGY registration' });
+  assert.equal(s.record().name, 'agy-agy-project');
 
   const sessions = await s.call('list_claude_sessions');
   assert.match(sessions.content[0].text, /This bridge is "agy-agy-project"/);
@@ -280,16 +360,20 @@ test('agy end to end: lazy register, send, agentapi push, cli control socket, cl
   const otherConversation = '11111111-2222-3333-4444-555555555555';
   await assert.rejects(callControl(ctrlSock, {
     tool: 'list_claude_sessions', args: {}, conversationId: otherConversation, cwd: '/work/wrong-project',
-  }), /different conversation/);
+  }), /different session/);
   assert.equal(s.record().cwd, '/work/Agy Project');
   await assert.rejects(callControl(ctrlSock, {
     tool: 'list_claude_sessions', args: {}, conversationId: '../../bad', cwd: '/work/wrong-project',
-  }), /exact Antigravity conversation UUID/);
+  }), /exact agy session UUID/);
 
   // A competing daemon for the same conversation must leave the live endpoint intact.
   const inode = fs.lstatSync(ctrlSock).ino;
   const duplicate = spawn(process.execPath, [SERVER, '--daemon'], { env: s.env, stdio: ['ignore', 'ignore', 'pipe'] });
-  t.after(() => duplicate.kill('SIGKILL'));
+  const duplicateStopped = new Promise(resolve => duplicate.once('exit', resolve));
+  fixtureCleanup(t).add(async () => {
+    if (duplicate.exitCode === null && duplicate.signalCode === null) duplicate.kill('SIGKILL');
+    await duplicateStopped;
+  });
   let duplicateExit;
   let duplicateError = '';
   duplicate.stderr.on('data', (chunk) => { duplicateError += chunk; });
@@ -338,21 +422,23 @@ test('agy end to end: lazy register, send, agentapi push, cli control socket, cl
   assert.equal(fs.existsSync(ctrlSock), false);
 });
 
-test('a duplicate MCP process cannot lock the inbox ahead of the idle control owner', async (t) => {
+test('a duplicate MCP connection shares the eager owner without stealing its inbox or control socket', async (t) => {
   const first = await startAgyServer(t);
   const socket = controlSocketPathFor(CONV, first.env);
-  await waitFor(() => fs.existsSync(socket), { what: 'first MCP process control socket' });
+  await waitFor(() => fs.existsSync(socket) && first.record(), { what: 'first eager MCP registration' });
   const inode = fs.lstatSync(socket).ino;
   const snapshot = path.join(first.env.CLAUDE_CONFIG_DIR, 'bridge-inbox', `agy-${CONV}.json`);
-  assert.equal(first.record(), undefined);
-  assert.equal(fs.existsSync(snapshot), false);
+  assert.equal(first.record().name, 'agy-agy-project');
 
-  // Both MCP processes use one UUID. The second calls a tool while the first remains lazy.
+  // Both MCP processes use one UUID. The second delegates to the existing owner.
   const second = spawn(process.execPath, [SERVER], {
     env: first.env, stdio: ['pipe', 'pipe', 'pipe'],
   });
-  t.after(() => second.kill('SIGKILL'));
   const exited = new Promise((resolve) => second.once('exit', (code) => resolve(code)));
+  fixtureCleanup(t).add(async () => {
+    if (second.exitCode === null && second.signalCode === null) second.kill('SIGKILL');
+    await exited;
+  });
   let buffer = '';
   let response;
   let stderr = '';
@@ -370,11 +456,11 @@ test('a duplicate MCP process cannot lock the inbox ahead of the idle control ow
     jsonrpc: '2.0', id: 1, method: 'tools/call',
     params: { name: 'list_claude_sessions', arguments: {} },
   }) + '\n');
-  const rejected = await waitFor(() => response, { what: 'duplicate MCP tool rejection' });
-  assert.equal(rejected.result.isError, true, stderr);
-  assert.match(rejected.result.content[0].text, /already owns this control socket/);
-  assert.equal(second.exitCode, null); // Keep the losing process alive to expose retained locks.
-  assert.equal(fs.existsSync(snapshot), false);
+  const shared = await waitFor(() => response, { what: 'shared MCP tool response' });
+  assert.notEqual(shared.result.isError, true, stderr);
+  assert.match(shared.result.content[0].text, /This bridge is "agy-agy-project"/);
+  assert.equal(second.exitCode, null);
+  assert.equal(fs.existsSync(path.join(first.env.CLAUDE_CONFIG_DIR, 'sessions', `${second.pid}.json`)), false);
   assert.equal(fs.lstatSync(socket).ino, inode);
 
   const accepted = await first.call('list_claude_sessions');
@@ -387,4 +473,29 @@ test('a duplicate MCP process cannot lock the inbox ahead of the idle control ow
   assert.equal(fs.lstatSync(socket).ino, inode);
   first.child.stdin.end();
   assert.equal((await first.exited).code, 0);
+});
+
+test('agentapi stdout errors retain native rejection details and uncertain RPC delivery without exposing the body', async (t) => {
+  const dir = tempDir(t);
+  const bin = path.join(dir, 'agentapi');
+  const body = 'private bridge message\nsecond line';
+  for (const [detail, uncertain] of [
+    ['ANTIGRAVITY_LS_ADDRESS is not set', false],
+    ['rpc error: code = Unauthenticated desc = missing CSRF token', false],
+    ['rpc error: code = NotFound desc = conversation not found', false],
+    [`rpc error: code = Unavailable desc = reset while sending ${body}`, true],
+    ['rpc error: code = DeadlineExceeded desc = response deadline', true],
+  ]) {
+    for (const status of [0, 1]) {
+      fs.writeFileSync(bin, `#!${process.execPath}\nconsole.log(${JSON.stringify(JSON.stringify({ response: {}, error: detail }))}); process.exit(${status});\n`, { mode: 0o755 });
+      await assert.rejects(queueMessage(bin, CONV, body), (err) => {
+        assert.equal(Boolean(err.deliveryUncertain), uncertain);
+        assert.equal(err.message.includes(body), false);
+        assert.match(err.message, uncertain ? /completion is unconfirmed/ : /failed:/);
+        if (detail.includes(body)) assert.match(err.message, /message redacted/);
+        else assert.equal(err.message.endsWith(detail), true);
+        return true;
+      });
+    }
+  }
 });

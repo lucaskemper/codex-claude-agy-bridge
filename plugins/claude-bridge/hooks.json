@@ -1,0 +1,18 @@
+{
+  "claude-bridge": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "node ./server/lifecycle.mjs agy",
+        "timeout": 10
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "node ./server/lifecycle.mjs agy",
+        "timeout": 10
+      }
+    ]
+  }
+}

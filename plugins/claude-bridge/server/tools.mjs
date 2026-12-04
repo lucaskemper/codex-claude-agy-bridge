@@ -6,7 +6,7 @@ import os from 'node:os';
 import { slugify } from './peer.mjs';
 import { threadIdOf } from './codex.mjs';
 import { conversationIdOf } from './agy.mjs';
-import { DELIVERY_MODES, deliveryMode, formatPeerMessage } from './message.mjs';
+import { DELIVERY_MODES, deliveryMode, formatPeerMessage, senderLabel } from './message.mjs';
 
 /** Under Claude Code's 1 MiB per-message limit, with room for the wrapper */
 export const MAX_MESSAGE_CHARS = 100_000;
@@ -17,7 +17,7 @@ const tidy = (dir) => (dir && dir.startsWith(home) ? `~${dir.slice(home.length)}
 const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
 
 function formatSession(s) {
-  return `${JSON.stringify(s.name ?? '(unnamed)')}: ${s.status ?? '?'}, ${tidy(s.cwd)} | ${s.address}${s.bridgeDelivery ? ' [urgent/fyi]' : ''}`;
+  return `${JSON.stringify(s.name ?? '(unnamed)')}: ${s.status ?? '?'}, ${tidy(s.cwd)} | ${s.address} [${senderLabel(s.host)}${s.wakeMode === 'next-turn' ? '; next turn' : s.wakeMode === 'manual' ? '; manual read' : ''}${s.bridgeDelivery ? '; urgent/fyi' : ''}]`;
 }
 
 /**
@@ -28,10 +28,10 @@ function formatSession(s) {
  */
 export function createTools({ connect, inbox, setName, host = 'codex', sessionIdOf }) {
   const isAgy = host === 'agy';
-  const chatLabel = isAgy ? 'this Antigravity conversation' : 'this Codex thread';
+  const chatLabel = isAgy ? 'this Antigravity conversation' : host === 'claude' ? 'this Claude conversation' : 'this Codex thread';
   const extractId = sessionIdOf ?? (isAgy ? (meta) => conversationIdOf(meta) : threadIdOf);
 
-  const formatMessages = ({ messages, notices, pushedSinceRead, pushing = 0, unconfirmed = 0 }) => {
+  const formatMessages = ({ messages, notices, pushedSinceRead, pushing = 0, unconfirmed = 0, oversized = 0 }) => {
     const parts = [];
     if (messages.length > 0) {
       parts.push(`${plural(messages.length, 'new message')} from peers:`);
@@ -47,6 +47,7 @@ export function createTools({ connect, inbox, setName, host = 'codex', sessionId
     }
     if (pushing > 0) parts.push(`${plural(pushing, 'message')} still being queued into ${chatLabel}; delivery is not confirmed yet.`);
     if (unconfirmed > 0) parts.push(`${plural(unconfirmed, 'message')} had an unconfirmed automatic push and may also be present in the conversation. Check before acting on them again.`);
+    if (oversized > 0) parts.push(`${plural(oversized, 'message')} exceeded the automatic push size and was kept for this explicit read.`);
     if (notices.length > 0) parts.push(`Delivery updates:\n${notices.map((n) => `- ${n}`).join('\n')}`);
     return parts.join('\n\n');
   };
@@ -54,6 +55,8 @@ export function createTools({ connect, inbox, setName, host = 'codex', sessionId
   const describeSend = (result) => {
     const who = JSON.stringify(result.target.name ?? result.target.address);
     switch (result.status) {
+      case 'queued':
+        return `Queued durably for ${who}${result.delivery === 'fyi' ? ' (silent inbox)' : ''}. ${result.target.status === 'offline' ? 'The session is offline; delivery resumes when its bridge starts.' : result.target.wakeMode === 'next-turn' ? 'Eligible messages enter its next native invocation.' : result.target.wakeMode === 'manual' ? 'Messages wait for an explicit inbox read.' : 'Its bridge will forward eligible messages.'} Read or execution is not confirmed. Message ID: ${result.msgId}.`;
       case 'delivered':
         return result.delivery === 'fyi' ? `Delivered to ${who} (silent inbox; read not confirmed).` : `Delivered to ${who} (receipt, not read confirmation).`;
       case 'unconfirmed':
@@ -85,33 +88,42 @@ export function createTools({ connect, inbox, setName, host = 'codex', sessionId
   return [
     {
       name: 'list_claude_sessions',
-      description: 'List local sessions and exact reply addresses.',
+      description: 'List local agents, online/offline status and stable reply addresses.',
       inputSchema: {
         type: 'object',
         properties: {
           include_peers: {
             type: 'boolean',
+            default: true,
             description: 'Include Codex, Antigravity and other peers.',
           },
+          limit: { type: 'integer', minimum: 1, maximum: 200, default: 50 },
+          offset: { type: 'integer', minimum: 0, maximum: 1000000, default: 0 },
         },
         additionalProperties: false,
       },
       annotations: { readOnlyHint: true, openWorldHint: false },
       async handler(args, { meta } = {}) {
+        const limit = args?.limit ?? 50;
+        const offset = args?.offset ?? 0;
+        if (!Number.isInteger(limit) || limit < 1 || limit > 200 || !Number.isInteger(offset) || offset < 0 || offset > 1000000) throw new Error('limit must be 1–200 and offset a nonnegative integer up to 1,000,000.');
         const peer = await withPeer(meta);
-        const sessions = await peer.sessions();
+        const all = (await peer.sessions()).filter(s => args?.include_peers !== false || s.claude)
+          .sort((a, b) => Number(b.status !== 'offline') - Number(a.status !== 'offline') || a.address.localeCompare(b.address));
+        const sessions = all.slice(offset, offset + limit);
         const claude = sessions.filter((s) => s.claude);
         const others = sessions.filter((s) => !s.claude);
-        const { name } = peer.info();
+        const { name, stableAddress } = peer.info();
         const parts = [
-          `This bridge is ${JSON.stringify(name)}.`,
+          `This bridge is ${JSON.stringify(name)} (${senderLabel(host)})${stableAddress ? ': ' + stableAddress : '.'}`,
           claude.length
             ? `Claude Code sessions (${claude.length}):\n${claude.map(formatSession).join('\n')}`
-            : 'No Claude Code sessions are running.',
+            : 'No Claude Code sessions on this page.',
         ];
-        if (args?.include_peers && others.length) {
+        if (args?.include_peers !== false && others.length) {
           parts.push(`Other peers (${others.length}):\n${others.map(formatSession).join('\n')}`);
         }
+        if (offset || all.length > limit) parts.push(`Showing ${sessions.length} of ${all.length} sessions${offset + limit < all.length ? '; next offset: ' + (offset + limit) : ''}.`);
         return parts.join('\n\n') + footer();
       },
     },
@@ -124,7 +136,7 @@ export function createTools({ connect, inbox, setName, host = 'codex', sessionId
         properties: {
           to: {
             type: 'string',
-            description: 'Exact uds: address or unique name.',
+            description: 'Stable bridge: address, live uds: address or unique name.',
           },
           message: {
             type: 'string',
@@ -140,7 +152,7 @@ export function createTools({ connect, inbox, setName, host = 'codex', sessionId
       },
       annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
       async handler(args, { meta } = {}) {
-        if (typeof args?.to !== 'string' || !args.to.trim()) throw new Error('to must be a session name or uds: address.');
+        if (typeof args?.to !== 'string' || !args.to.trim()) throw new Error('to must be a session name, bridge: address or uds: address.');
         if (typeof args?.message !== 'string' || !args.message.trim()) throw new Error('message is empty.');
         if (args.message.length > MAX_MESSAGE_CHARS) {
           throw new Error(`message is ${args.message.length} characters; the limit is ${MAX_MESSAGE_CHARS}.`);
@@ -194,8 +206,8 @@ export function createTools({ connect, inbox, setName, host = 'codex', sessionId
           throw new Error(`Use lowercase letters, digits and dashes only${name ? `, e.g. "${name}"` : ''}.`);
         }
         const taken = (await peer.sessions()).some((s) => s.name === name);
-        if (taken) throw new Error(`Another live session is already named "${name}".`);
-        setName(name);
+        if (taken) throw new Error(`Another registered session is already named "${name}".`);
+        await setName(name);
         return `This bridge is now ${JSON.stringify(name)}.` + footer();
       },
     },

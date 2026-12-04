@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { createInbox } from '../plugins/claude-bridge/server/inbox.mjs';
+import { formatPush } from '../plugins/claude-bridge/server/message.mjs';
 import { tempDir, waitFor } from './helpers.mjs';
 
 const msg = (text) => ({ id: text, from: 'uds:/tmp/c.sock', fromName: 'main', text, ts: 0 });
@@ -532,4 +533,386 @@ test('urgent arriving during a definite failed push gets one new attempt', async
  reject(new Error('host unavailable'));
  await waitFor(()=>pushes.length===2 && inbox.status().pushing===0);
  assert.deepEqual(pushes,[['old'],['old','urgent']]);
+});
+
+test('bounded pushes include UTF-8, provenance and separators and drain sequentially', async (t) => {
+  const messages = [
+    { ...msg('one'), text: '🙂'.repeat(10) },
+    { ...msg('two'), text: 'é'.repeat(10) },
+    { ...msg('three'), text: 'ASCII'.repeat(10) },
+  ];
+  const pushSize = (batch) => Buffer.byteLength(formatPush(batch));
+  const maxPushBytes = pushSize(messages.slice(0, 2));
+  assert.ok(formatPush(messages.slice(0, 2)).length < maxPushBytes);
+  assert.ok(pushSize(messages) > maxPushBytes);
+  const batches = [];
+  const releases = [];
+  const inbox = createInbox({ debounceMs: 1, pushSize, maxPushBytes, push: (batch) => {
+    assert.ok(pushSize(batch) <= maxPushBytes);
+    batches.push(batch.map((m) => m.id));
+    return new Promise((resolve) => releases.push(resolve));
+  } });
+  t.after(() => inbox.close());
+  for (const message of messages) inbox.add(message);
+  await waitFor(() => releases.length === 1);
+  assert.deepEqual(batches, [['one', 'two']]);
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(releases.length, 1);
+  releases[0]();
+  await waitFor(() => releases.length === 2);
+  assert.deepEqual(batches, [['one', 'two'], ['three']]);
+  releases[1]();
+  await waitFor(() => inbox.status().pushing === 0);
+  assert.equal(inbox.take().pushedSinceRead, 3);
+});
+
+test('an oversized first message stays readable without blocking later eligible messages', async (t) => {
+  const batches = [];
+  const inbox = createInbox({ debounceMs: 1, maxPushBytes: 200,
+    pushSize: (batch) => Buffer.byteLength(formatPush(batch)),
+    push: async (batch) => batches.push(batch.map((m) => m.id)),
+  });
+  t.after(() => inbox.close());
+  // The formatted sender header alone is too large: body-only sizing is unsafe.
+  inbox.add({ ...msg('large'), fromName: '🙂'.repeat(100), text: 'x' });
+  inbox.add(msg('first'));
+  inbox.add({ ...msg('silent'), delivery: 'fyi' });
+  inbox.add(msg('second'));
+  await waitFor(() => batches.length === 1 && inbox.status().pushing === 0);
+  assert.deepEqual(batches, [['first', 'second']]);
+  assert.equal(inbox.status().oversized, 1);
+  inbox.add(msg('third'));
+  await waitFor(() => batches.length === 2 && inbox.status().pushing === 0);
+  assert.deepEqual(batches, [['first', 'second'], ['third']]);
+  const read = inbox.take();
+  assert.deepEqual(read.messages.map((m) => m.id), ['large', 'silent']);
+  assert.equal(read.oversized, 1);
+  assert.equal(read.pushedSinceRead, 3);
+  assert.equal(inbox.status().oversized, undefined);
+});
+
+test('a definite failed bounded batch does not hot-retry while later batches drain', async (t) => {
+  const pushSize = (batch) => Buffer.byteLength(formatPush(batch));
+  const attempts = [];
+  const inbox = createInbox({ debounceMs: 1, pushSize, maxPushBytes: pushSize([msg('a')]),
+    push: async (batch) => {
+      attempts.push(batch.map((m) => m.text));
+      if (batch.some((m) => m.text === 'a')) throw new Error('first message rejected');
+    },
+  });
+  t.after(() => inbox.close());
+  for (const text of ['a', 'b', 'c']) inbox.add(msg(text));
+  await waitFor(() => attempts.length === 3 && inbox.status().pushing === 0);
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  assert.deepEqual(attempts, [['a'], ['b'], ['c']]);
+  assert.equal(inbox.status().unread, 1);
+  // A real new arrival permits one additional attempt, not an endless retry.
+  inbox.add(msg('d'));
+  await waitFor(() => attempts.length === 5 && inbox.status().pushing === 0);
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  assert.deepEqual(attempts, [['a'], ['b'], ['c'], ['a'], ['d']]);
+  const read = inbox.take();
+  assert.deepEqual(read.messages.map((m) => m.text), ['a']);
+  assert.equal(read.pushedSinceRead, 3);
+  assert.equal(read.unconfirmed, undefined);
+});
+
+test('uncertain bounded batches remain readable and never retry as other batches drain', async (t) => {
+  const pushSize = (batch) => Buffer.byteLength(formatPush(batch));
+  const attempts = [];
+  const inbox = createInbox({ debounceMs: 1, pushSize, maxPushBytes: pushSize([msg('a')]),
+    push: async (batch) => {
+      attempts.push(batch.map((m) => m.text));
+      if (batch.some((m) => m.text === 'a')) throw Object.assign(new Error('receipt lost'), { deliveryUncertain: true });
+    },
+  });
+  t.after(() => inbox.close());
+  for (const text of ['a', 'b', 'c']) inbox.add(msg(text));
+  await waitFor(() => attempts.length === 3 && inbox.status().pushing === 0);
+  inbox.add(msg('d'));
+  await waitFor(() => attempts.length === 4 && inbox.status().pushing === 0);
+  assert.deepEqual(attempts, [['a'], ['b'], ['c'], ['d']]);
+  const read = inbox.take();
+  assert.deepEqual(read.messages.map((m) => m.text), ['a']);
+  assert.equal(read.unconfirmed, 1);
+  assert.equal(read.pushedSinceRead, 3);
+});
+
+test('a failed size calculation preserves accepted messages without an unhandled timer failure', async (t) => {
+  const pushes = [];
+  const errors = [];
+  const inbox = createInbox({ debounceMs: 1, maxPushBytes: 100,
+    pushSize: () => { throw new Error('format unavailable'); },
+    onPushError: (error) => errors.push(error), push: async (batch) => pushes.push(batch),
+  });
+  t.after(() => inbox.close());
+  assert.equal(inbox.add(msg('accepted')), true);
+  await waitFor(() => errors.length === 1);
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.deepEqual(pushes, []);
+  assert.deepEqual(errors, ['format unavailable']);
+  assert.deepEqual(inbox.take().messages.map((m) => m.text), ['accepted']);
+});
+
+test('observed held or uncertain delivery stays suppressed across restart and explicit reads report it', async (t) => {
+  const file = inboxFile(t);
+  const first = createInbox({ journalPath: file, debounceMs: 1, push: async () => {
+    throw Object.assign(new Error('native receipt is held'), { deliveryUncertain: true });
+  } });
+  first.add({ ...msg('held'), delivery: 'urgent' });
+  await waitFor(() => first.status().unconfirmed === 1 && first.status().pushing === 0);
+  const saved = JSON.parse(fs.readFileSync(file, 'utf8'));
+  assert.equal(saved.version, 2);
+  assert.equal(saved.messages[0].pushUncertain, true);
+  first.close();
+  const pushes = [];
+  const resumed = createInbox({ journalPath: file, debounceMs: 1, push: async (batch) => pushes.push(batch.map((m) => m.text)) });
+  assert.equal(resumed.status().unconfirmed, 1);
+  resumed.add(msg('fresh'));
+  await waitFor(() => pushes.length === 1 && resumed.status().pushing === 0);
+  assert.deepEqual(pushes, [['fresh']]);
+  const read = resumed.take();
+  assert.deepEqual(read.messages.map((m) => m.text), ['held']);
+  assert.equal(read.unconfirmed, 1);
+  assert.equal(read.messages[0].pushUncertain, undefined); // storage metadata never enters the prompt
+  resumed.close();
+  const final = createInbox({ journalPath: file, push: null });
+  assert.equal(final.status().unconfirmed, 0);
+  assert.deepEqual(final.take().messages, []);
+  final.close();
+});
+
+test('a crash after observed uncertainty cannot restart the automatic push', async (t) => {
+  const file = inboxFile(t);
+  const module = new URL('../plugins/claude-bridge/server/inbox.mjs', import.meta.url).href;
+  const child = spawnSync(process.execPath, ['--input-type=module', '-e', `
+    import { createInbox } from ${JSON.stringify(module)};
+    const inbox = createInbox({ journalPath: ${JSON.stringify(file)}, debounceMs: 1,
+      push: async () => { throw Object.assign(new Error('host acknowledgement lost'), { deliveryUncertain: true }); },
+      onPushError: () => process.kill(process.pid, 'SIGKILL') });
+    inbox.add(${JSON.stringify(msg('observed-before-crash'))});
+    setInterval(() => {}, 1000);
+  `], { encoding: 'utf8', timeout: 5000 });
+  assert.equal(child.signal, 'SIGKILL', child.stderr);
+  const pushes = [];
+  const recovered = createInbox({ journalPath: file, debounceMs: 1, push: async (batch) => pushes.push(batch) });
+  t.after(() => recovered.close());
+  await new Promise(resolve => setTimeout(resolve, 30));
+  assert.deepEqual(pushes, []);
+  assert.equal(recovered.take().unconfirmed, 1);
+});
+
+test('a full snapshot reserves space for durable no-retry state before host delivery', async (t) => {
+  const file = inboxFile(t);
+  const seed = createInbox({ journalPath: file, push: null });
+  seed.add(msg('exact-size-bound'));
+  seed.close();
+  const bytes = fs.statSync(file).size;
+  const inbox = createInbox({ journalPath: file, maxBytes: bytes, debounceMs: 1, push: async () => {
+    throw Object.assign(new Error('held'), { deliveryUncertain: true });
+  } });
+  t.after(() => inbox.close());
+  await waitFor(() => inbox.status().unconfirmed === 1 && inbox.status().pushing === 0);
+  assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).messages[0].pushUncertain, true);
+  assert.ok(fs.statSync(file).size <= bytes);
+  assert.doesNotMatch(inbox.status().lastPushError, /could not persist/);
+});
+
+test('legacy snapshots migrate before pushing and malformed no-retry state is refused', (t) => {
+  const file = inboxFile(t);
+  const seed = createInbox({ journalPath: file, push: null });
+  seed.add(msg('legacy'));
+  seed.close();
+  const legacy = JSON.parse(fs.readFileSync(file, 'utf8'));
+  legacy.version = 1;
+  delete legacy.messages[0].pushUncertain;
+  fs.writeFileSync(file, JSON.stringify(legacy), { mode: 0o600 });
+  const migrated = createInbox({ journalPath: file, push: null });
+  assert.equal(migrated.status().unread, 1);
+  const saved = JSON.parse(fs.readFileSync(file, 'utf8'));
+  assert.equal(saved.version, 2);
+  assert.equal(saved.messages[0].pushUncertain, false);
+  migrated.close();
+  for (const invalid of [undefined, 'true', 1, null]) {
+    const malformed = structuredClone(saved);
+    if (invalid === undefined) delete malformed.messages[0].pushUncertain;
+    else malformed.messages[0].pushUncertain = invalid;
+    fs.writeFileSync(file, JSON.stringify(malformed));
+    assert.throws(() => createInbox({ journalPath: file }), /no-retry state/);
+  }
+});
+
+test('failed no-retry persistence is reported and clean shutdown retries only the disk commit', async (t) => {
+  const file = inboxFile(t);
+  let reject;
+  let attempts = 0;
+  const inbox = createInbox({ journalPath: file, debounceMs: 1, push: () => {
+    attempts++;
+    return new Promise((_resolve, fail) => { reject = fail; });
+  } });
+  inbox.add(msg('disk-repair'));
+  await waitFor(() => reject);
+  fs.chmodSync(file, 0o644);
+  reject(Object.assign(new Error('held'), { deliveryUncertain: true }));
+  await waitFor(() => inbox.status().lastPushError?.includes('could not persist no-retry state'));
+  assert.match(inbox.status().lastPushError, /restart may replay/);
+  assert.equal(inbox.status().unconfirmed, 1);
+  fs.chmodSync(file, 0o600);
+  inbox.close();
+  assert.equal(attempts, 1);
+  const recovered = createInbox({ journalPath: file, push: null });
+  assert.equal(recovered.take().unconfirmed, 1);
+  recovered.close();
+});
+
+test('failed completion after host acceptance durably suppresses the recovered message when storage recovers', async (t) => {
+  const file = inboxFile(t);
+  const originalRename = fs.renameSync;
+  let failNext = false;
+  const mock = t.mock.method(fs, 'renameSync', (...args) => {
+    if (failNext) { failNext = false; throw new Error('one failed completion commit'); }
+    return originalRename(...args);
+  });
+  const inbox = createInbox({ journalPath: file, debounceMs: 1, push: async () => { failNext = true; } });
+  inbox.add(msg('already-host-accepted'));
+  await waitFor(() => inbox.status().unconfirmed === 1 && inbox.status().pushing === 0);
+  inbox.close();
+  mock.mock.restore();
+  const recovered = createInbox({ journalPath: file, push: null });
+  const read = recovered.take();
+  assert.equal(read.unconfirmed, 1);
+  assert.equal(read.messages[0].text, 'already-host-accepted');
+  recovered.close();
+});
+
+test('space notifications run only after a durable read frees messages', (t) => {
+  const file = inboxFile(t);
+  let notifications = 0;
+  const inbox = createInbox({ journalPath: file, push: null, onSpaceAvailable: () => {
+    notifications++;
+    assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).messages.length, 0);
+  } });
+  t.after(() => inbox.close());
+  inbox.take();
+  assert.equal(notifications, 0);
+  inbox.add(msg('read-to-free-space'));
+  fs.chmodSync(file, 0o644);
+  assert.throws(() => inbox.take(), /private regular file/);
+  assert.equal(notifications, 0);
+  fs.chmodSync(file, 0o600);
+  assert.equal(inbox.take().messages.length, 1);
+  assert.equal(notifications, 1);
+  inbox.take();
+  assert.equal(notifications, 1);
+});
+
+test('notification errors cannot undo committed reads or native host pushes', async (t) => {
+  const errors = [];
+  const manual = createInbox({ onSpaceAvailable: () => { throw new Error('manual notification failed'); }, onPushError: err => errors.push(err) });
+  manual.add(msg('manual'));
+  assert.equal(manual.take().messages[0].text, 'manual');
+  assert.equal(manual.status().unread, 0);
+  assert.match(errors[0], /Queue space notification failed: manual notification failed/);
+  manual.close();
+  let pushes = 0;
+  const file = inboxFile(t);
+  const automatic = createInbox({ journalPath: file, debounceMs: 1,
+    push: async () => { pushes++; },
+    onSpaceAvailable: async () => { throw new Error('async notification failed'); },
+    onPushError: err => errors.push(err),
+  });
+  t.after(() => automatic.close());
+  automatic.add(msg('automatic'));
+  await waitFor(() => errors.length === 2);
+  assert.equal(pushes, 1);
+  assert.equal(automatic.status().unread, 0);
+  assert.equal(automatic.status().unconfirmed, 0);
+  assert.equal(automatic.take().pushedSinceRead, 1);
+  assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).messages.length, 0);
+  await new Promise(resolve => setTimeout(resolve, 25));
+  assert.equal(pushes, 1);
+});
+
+test('a rejected host push does not announce free queue space', async (t) => {
+  let notifications = 0;
+  const inbox = createInbox({ debounceMs: 1,
+    push: async () => { throw new Error('host unavailable'); },
+    onSpaceAvailable: () => { notifications++; },
+  });
+  t.after(() => inbox.close());
+  inbox.add(msg('still-full'));
+  await waitFor(() => inbox.status().lastPushError);
+  assert.equal(notifications, 0);
+  assert.equal(inbox.status().unread, 1);
+});
+
+test('native hook reads consume one bounded normal or urgent batch while FYI and oversized messages remain silent', (t) => {
+  const file = inboxFile(t);
+  const pushSize = messages => Buffer.byteLength(formatPush(messages));
+  let spaces = 0;
+  const inbox = createInbox({ journalPath: file, push: null, pushSize, maxPushBytes: pushSize([msg('one')]),
+    onSpaceAvailable: () => { spaces++; },
+  });
+  t.after(() => inbox.close());
+  // Put skipped entries first to show that they cannot block eligible messages.
+  inbox.add({ ...msg('silent'), delivery: 'fyi' });
+  inbox.add({ ...msg('large'), text: 'x'.repeat(1000) });
+  inbox.add(msg('one'));
+  inbox.add(msg('two'));
+  const first = inbox.take({ autoOnly: true });
+  assert.deepEqual(first.messages.map(message => message.id), ['one']);
+  assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).messages.length, 3);
+  assert.deepEqual(inbox.take({ autoOnly: true }).messages.map(message => message.id), ['two']);
+  assert.deepEqual(inbox.take({ autoOnly: true }).messages, []);
+  assert.equal(spaces, 2);
+  const explicit = inbox.take();
+  assert.deepEqual(explicit.messages.map(message => message.id), ['silent', 'large']);
+  assert.equal(explicit.oversized, 1);
+  const urgentMessage = { ...msg('urgent'), delivery: 'urgent' };
+  const urgent = createInbox({ push: null, pushSize, maxPushBytes: pushSize([urgentMessage]) });
+  urgent.add(urgentMessage);
+  assert.equal(urgent.take({ autoOnly: true }).messages[0].delivery, 'urgent');
+  urgent.close();
+});
+
+test('native hook reads preserve uncertain messages, delivery notices and successful push counters', async (t) => {
+  const inbox = createInbox({ debounceMs: 1, push: async batch => {
+    if (batch.some(message => message.id === 'held')) throw Object.assign(new Error('held for approval'), { deliveryUncertain: true });
+  } });
+  t.after(() => inbox.close());
+  inbox.add(msg('held'));
+  await waitFor(() => inbox.status().unconfirmed === 1 && inbox.status().pushing === 0);
+  inbox.add(msg('pushed'));
+  await waitFor(() => inbox.status().unread === 1 && inbox.status().pushing === 0);
+  inbox.notice('native receipt update');
+  inbox.add({ ...msg('fyi'), delivery: 'fyi' });
+  inbox.add(msg('hook-eligible'));
+  const automatic = inbox.take({ autoOnly: true });
+  assert.deepEqual(automatic.messages.map(message => message.id), ['hook-eligible']);
+  assert.deepEqual(automatic.notices, []);
+  assert.equal(automatic.pushedSinceRead, 0);
+  assert.equal(inbox.status().unconfirmed, 1);
+  assert.equal(inbox.status().notices, 1);
+  const explicit = inbox.take();
+  assert.deepEqual(explicit.messages.map(message => message.id), ['held', 'fyi']);
+  assert.equal(explicit.unconfirmed, 1);
+  assert.deepEqual(explicit.notices, ['native receipt update']);
+  assert.equal(explicit.pushedSinceRead, 1);
+});
+
+test('native hook reads never consume a message reserved by an active native push', async (t) => {
+  let release;
+  const inbox = createInbox({ debounceMs: 1, push: () => new Promise(resolve => { release = resolve; }) });
+  t.after(() => inbox.close());
+  inbox.add(msg('in-flight'));
+  await waitFor(() => release);
+  inbox.add(msg('hook-only'));
+  assert.deepEqual(inbox.take({ autoOnly: true }).messages.map(message => message.id), ['hook-only']);
+  assert.deepEqual(inbox.take({ autoOnly: true }).messages, []);
+  assert.equal(inbox.status().pushing, 1);
+  release();
+  await waitFor(() => inbox.status().pushing === 0);
+  const read = inbox.take();
+  assert.deepEqual(read.messages, []);
+  assert.equal(read.pushedSinceRead, 1);
 });
