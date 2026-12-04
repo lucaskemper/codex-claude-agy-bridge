@@ -6,6 +6,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { openInboxStore } from './inbox-store.mjs';
+import { deliveryMode } from './message.mjs';
 
 const PUSH_DEBOUNCE_MS = 500;
 const DEFAULT_MAX_MESSAGES = 10_000;
@@ -14,7 +15,12 @@ const MAX_NOTICES = 1000;
 const MAX_NOTICE_BYTES = 64 * 1024;
 
 const messageKey = (message) => JSON.stringify([message.from, message.id]);
-const fingerprint = (message) => createHash('sha256').update(message.text).digest('hex');
+// Keep normal hashes compatible with existing snapshots. Mode changes for a
+// retransmitted ID are conflicts, not another opportunity to wake a session.
+const fingerprint = (message) => {
+  const hash = createHash('sha256').update(message.text).digest('hex');
+  return message.delivery && message.delivery !== 'normal' ? message.delivery + ':' + hash : hash;
+};
 
 function copyMessage(message) {
   if (!message || typeof message !== 'object' || typeof message.from !== 'string' ||
@@ -24,7 +30,10 @@ function copyMessage(message) {
       (message.fromName !== undefined && typeof message.fromName !== 'string')) {
     throw new Error('Invalid inbox message');
   }
-  return { id: message.id, from: message.from, ...(message.fromName !== undefined && { fromName: message.fromName }), text: message.text, ts: message.ts };
+  const delivery = deliveryMode(message.delivery);
+  if (message.senderKind !== undefined && !['claude', 'codex', 'agy'].includes(message.senderKind)) throw new Error('Invalid sender kind');
+  return { id: message.id, from: message.from, ...(message.fromName !== undefined && { fromName: message.fromName }), text: message.text, ts: message.ts,
+    ...(delivery !== 'normal' && { delivery }), ...(message.senderKind && { senderKind: message.senderKind }) };
 }
 
 /**
@@ -45,6 +54,7 @@ export function createInbox({ push, debounceMs = PUSH_DEBOUNCE_MS, onPushError, 
   let noticeOverflow = 0;
   const waiters = new Set();
   let timer;
+  let timerUrgent = false;
   let activeBatch;
   const uncertain = new Set();
   let pushedSinceRead = 0;
@@ -66,11 +76,18 @@ export function createInbox({ push, debounceMs = PUSH_DEBOUNCE_MS, onPushError, 
     store?.save(state);
   };
   const available = () => activeBatch ? pending.filter((m) => !activeBatch.has(messageKey(m))) : pending;
-  const pushable = () => pending.filter((m) => !uncertain.has(messageKey(m)));
+  const pushable = () => pending.filter((m) => m.delivery !== 'fyi' && !uncertain.has(messageKey(m)));
   const schedule = () => {
-    if (!closed && push && !timer && !activeBatch && !waiters.size && pushable().length) {
-      timer = setTimeout(flush, debounceMs);
+    if (closed || !push || activeBatch || waiters.size) return;
+    const batch = pushable();
+    if (!batch.length) return;
+    const urgent = batch.some((m) => m.delivery === 'urgent');
+    if (timer) {
+      if (!urgent || timerUrgent) return;
+      clearTimeout(timer);
     }
+    timerUrgent = urgent;
+    timer = setTimeout(flush, urgent ? 0 : debounceMs);
   };
   const reportPushError = (err) => {
     lastPushError = err?.message ?? String(err);
@@ -79,6 +96,7 @@ export function createInbox({ push, debounceMs = PUSH_DEBOUNCE_MS, onPushError, 
 
   async function flush() {
     timer = undefined;
+    timerUrgent = false;
     if (closed || !push || activeBatch || waiters.size) return;
     const batch = pushable().map((m) => ({ ...m }));
     if (!batch.length) return;
@@ -108,7 +126,7 @@ export function createInbox({ push, debounceMs = PUSH_DEBOUNCE_MS, onPushError, 
       wake();
       // Do not loop/retry uncertain failures automatically. New messages or reads
       // can recover them; a successful batch allows the next queued batch through.
-      if (succeeded || [...batchKeys].every((key) => uncertain.has(key))) schedule();
+      if (succeeded || [...batchKeys].every((key) => uncertain.has(key)) || pushable().some(m => !batchKeys.has(messageKey(m)))) schedule();
     }
   }
 
@@ -135,7 +153,7 @@ export function createInbox({ push, debounceMs = PUSH_DEBOUNCE_MS, onPushError, 
           const recoveredReceipts = new Map();
           for (const entry of state.receipts) {
             if (!Array.isArray(entry) || entry.length !== 2 || typeof entry[0] !== 'string' ||
-                typeof entry[1] !== 'string' || !/^[0-9a-f]{64}$/.test(entry[1]) || recoveredReceipts.has(entry[0])) {
+                typeof entry[1] !== 'string' || !/^(?:(?:urgent|fyi):)?[0-9a-f]{64}$/.test(entry[1]) || recoveredReceipts.has(entry[0])) {
               throw new Error(`Invalid inbox receipts: ${file}`);
             }
             recoveredReceipts.set(...entry);
@@ -184,7 +202,7 @@ export function createInbox({ push, debounceMs = PUSH_DEBOUNCE_MS, onPushError, 
       pending = next;
       receipts = seen;
       if (waiters.size) wake();
-      else schedule();
+      else if (accepted.delivery !== 'fyi') schedule();
       return true;
     },
 

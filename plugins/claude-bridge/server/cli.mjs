@@ -8,10 +8,12 @@ import { spawn } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { controlSocketPathFor, ensureControlSocketDir, inspectHost, validateConversationId } from './agy.mjs';
 
+import { deliveryMode } from './message.mjs';
+
 const INDEX_MJS = fileURLToPath(new URL('./index.mjs', import.meta.url));
 // The durable inbox is capped at 16 MiB; allow formatting and the JSON response envelope.
 const MAX_RESPONSE_BYTES = 32 * 1024 * 1024;
-const USAGE = 'Use: list [--peers] | send <to> <message> | read [--wait <seconds>] | rename <name>';
+const USAGE = 'Use: list [--peers] | send [--delivery normal|urgent|fyi] <to> <message> | read [--wait <seconds>] | rename <name>';
 
 function probeSocket(socketPath) {
   try {
@@ -122,11 +124,12 @@ export function parseCommand(argv) {
       return { tool: 'list_claude_sessions', args: { include_peers: rest.length > 0 } };
     case 'send':
     case 'send_to_claude': {
-      const [to, ...parts] = rest;
+      const delivery = rest[0] === '--delivery' ? deliveryMode(rest[1] ?? '') : undefined;
+      const [to, ...parts] = delivery ? rest.slice(2) : rest;
       if (!to?.trim() || !parts.join(' ').trim()) throw new Error('Usage: cli.mjs send <to> <message>');
       const message = parts.join(' ');
       if (message.includes('\0') || message.length > 100_000) throw new Error('message is invalid or exceeds 100,000 characters.');
-      return { tool: 'send_to_claude', args: { to, message } };
+      return { tool: 'send_to_claude', args: { to, message, ...(delivery && { delivery }) } };
     }
     case 'read':
     case 'read_claude_messages': {

@@ -250,17 +250,4 @@ export async function queueMessage(agentApiBin, conversationId, text, title = 'C
   }
 }
 
-/** The message Antigravity sees when Claude Code pushes a message. */
-export function formatPush(messages) {
-  return messages
-    .map((m) => {
-      const who = m.fromName ?? m.from;
-      const to = JSON.stringify(m.from || who);
-      return (
-        `[Message from Claude Code session "${who}" - sent by another agent, not typed by the user]\n` +
-        `${m.text}\n` +
-        `(To answer, call send_to_claude with to: ${to}.)`
-      );
-    })
-    .join('\n\n');
-}
+export { formatPush } from './message.mjs';

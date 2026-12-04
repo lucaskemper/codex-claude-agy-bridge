@@ -72,3 +72,11 @@ test('CLI control client bounds silent, oversized, malformed and truncated respo
   const negative = await controlStub(t, (conn) => conn.end(JSON.stringify({ ok: false, error: 'wrong conversation' }) + '\n'));
   await assert.rejects(callControl(negative, payload), /wrong conversation/);
 });
+
+test('CLI parses explicit delivery without changing legacy send syntax', () => {
+  assert.deepEqual(parseCommand(['send','--delivery','fyi','engine','note']), {
+    tool:'send_to_claude', args:{to:'engine',message:'note',delivery:'fyi'}
+  });
+  assert.throws(()=>parseCommand(['send','--delivery','unknown','engine','note']),/delivery must be/);
+  assert.throws(()=>parseCommand(['send','--delivery','urgent']),/Usage/);
+});

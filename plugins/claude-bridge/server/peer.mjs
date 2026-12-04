@@ -17,6 +17,7 @@ import path from 'node:path';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { randomUUID } from 'node:crypto';
+import { DELIVERY_CAPABILITY, deliveryMode, formatPeerMessage } from './message.mjs';
 
 const execFileAsync = promisify(execFile);
 
@@ -84,7 +85,8 @@ export function wrapContent(from, fromName, body) {
 }
 
 /** One NDJSON line carrying a message. No `from-mode`: the bridge has no permission mode to attest. */
-export function encodeFrame(from, fromName, body, msgId = randomUUID()) {
+export function encodeFrame(from, fromName, body, msgId = randomUUID(), delivery = 'normal') {
+  delivery = deliveryMode(delivery);
   return (
     JSON.stringify({
       msgV: 1,
@@ -92,6 +94,7 @@ export function encodeFrame(from, fromName, body, msgId = randomUUID()) {
       type: 'user',
       message: { role: 'user', content: wrapContent(from, fromName, body) },
       priority: 'next',
+      ...(delivery !== 'normal' && { bridge_delivery: delivery }),
       from,
     }) + '\n'
   );
@@ -130,6 +133,8 @@ export function parseFrameLine(line) {
     if (wrapped?.from && typeof frame.from === 'string' && wrapped.from !== frame.from) return null;
     if (frame.msg_id !== undefined && (typeof frame.msg_id !== 'string' || !frame.msg_id || frame.msg_id.length > 256)) return null;
     const from = wrapped?.from ?? (typeof frame.from === 'string' ? frame.from : 'unknown');
+    let delivery;
+    try { delivery = deliveryMode(frame.bridge_delivery); } catch { return null; }
     return {
       kind: 'message',
       message: {
@@ -137,6 +142,7 @@ export function parseFrameLine(line) {
         from,
         ...(wrapped?.fromName && { fromName: wrapped.fromName }),
         text: wrapped ? wrapped.body : content,
+        ...(delivery !== 'normal' && { delivery }),
       },
     };
   }
@@ -302,6 +308,7 @@ export async function listSessions({ env = process.env, platform = process.platf
       socketPath: r.messagingSocketPath,
       address: socketAddress(r.messagingSocketPath),
       claude: typeof r.kind === 'string',
+      bridgeDelivery: r.bridgeDelivery === DELIVERY_CAPABILITY && r.entrypoint === 'codex-claude-agy-bridge' && typeof r.kind !== 'string',
       updatedAt: typeof r.updatedAt === 'number' ? r.updatedAt : 0,
     }))
     .sort((a, b) => b.updatedAt - a.updatedAt);
@@ -568,13 +575,20 @@ export async function createPeer(opts) {
     if (parsed?.kind === 'message') {
       try {
         if (!opts.onMessage) throw new Error('No inbox is attached.');
-        const accepted = opts.onMessage({ id: randomUUID(), ...parsed.message, ts: Date.now() });
+        // Resolve the sender's host from its registry entry, not the body or name prefix.
+        const sender = readRecords(registryDir).find((r) => socketAddress(r.messagingSocketPath) === parsed.message.from && pidAlive(r.pid) && (r.pidDomain === undefined || r.pidDomain === pidDomain));
+        const senderKind = typeof sender?.kind === 'string' ? 'claude'
+          : sender?.entrypoint === 'codex-claude-agy-bridge' && ['codex', 'agy'].includes(sender.bridgeHost) ? sender.bridgeHost
+          : undefined;
+        const accepted = opts.onMessage({ id: randomUUID(), ...parsed.message,
+          ...(typeof sender?.name === 'string' && sender.name && { fromName: sender.name }),
+          ...(senderKind && { senderKind }), ts: Date.now() });
         if (typeof accepted?.then === 'function') {
           // Do not let an accidentally asynchronous callback produce an unhandled rejection.
           Promise.resolve(accepted).catch(() => {});
           throw new Error('Inbox persistence must complete synchronously.');
         }
-        receipt(parsed.message, 'delivered', 'accepted by the bridge inbox; host consumption is not confirmed');
+        receipt(parsed.message, 'delivered', parsed.message.delivery === 'fyi' ? 'stored silently in bridge inbox; read not confirmed' : 'accepted by the bridge inbox; host consumption is not confirmed');
       } catch (err) {
         receipt(parsed.message, 'refused', 'the bridge inbox could not accept this message');
         reportError(err);
@@ -661,6 +675,8 @@ export async function createPeer(opts) {
         version: `codex-claude-agy-bridge@${opts.version}`,
         peerProtocol: 1,
         peerFeatures: [],
+        bridgeDelivery: DELIVERY_CAPABILITY,
+        ...(['codex', 'agy'].includes(opts.host) && { bridgeHost: opts.host }),
         entrypoint: 'codex-claude-agy-bridge',
         pidDomain,
         messagingSocketPath: socketPath,
@@ -702,15 +718,22 @@ export async function createPeer(opts) {
      * "delivered" always requires an explicit correlated receipt. Silence is "unconfirmed",
      * because a flushed socket write does not establish acceptance or host consumption.
      */
-    async send(to, text) {
+    async send(to, text, delivery = 'normal') {
+      delivery = deliveryMode(delivery);
       if (closed) throw new Error('The bridge is shut down.');
       const target = resolveTarget(to, await sessionsNow());
       if (closed) throw new Error('The bridge is shut down.');
       if (target.socketPath === socketPath) throw new Error('That address is this bridge itself.');
       if (typeof text !== 'string' || !text.trim()) throw new Error('The message is empty.');
       if (activeSends.size >= MAX_PENDING_SENDS) throw new Error('Too many messages are awaiting delivery receipts.');
+      if (delivery !== 'normal' && !target.bridgeDelivery) {
+        throw new Error('Urgent/FYI delivery requires an updated bridge peer; native Claude and older peers support normal only. Nothing sent.');
+      }
       const msgId = randomUUID();
-      const frame = encodeFrame(from, name, text, msgId);
+      // Native Claude can display the message as a user turn. Put provenance inside
+      // the body too; updated bridge peers build their own envelope on reception.
+      const body = target.bridgeDelivery ? text : formatPeerMessage({from, fromName: name, senderKind: opts.host, text}, {reply: false});
+      const frame = encodeFrame(from, name, body, msgId, delivery);
       if (Buffer.byteLength(frame, 'utf8') > 1024 * 1024) throw new Error('The encoded message exceeds the 1 MiB limit.');
       activeSends.add(msgId);
       const status = new Promise((resolve) => pendingStatus.set(msgId, resolve));
@@ -735,6 +758,7 @@ export async function createPeer(opts) {
         return {
           msgId,
           target,
+          delivery,
           status: reported?.status ?? 'unconfirmed',
           reason: reported?.reason ?? (reported ? undefined : transportError
             ? `${transportError.message}; delivery may have occurred but no receipt arrived; do not automatically resend`

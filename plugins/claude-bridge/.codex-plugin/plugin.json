@@ -1,6 +1,6 @@
 {
   "name": "claude-bridge",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Two-way chat between Codex or Antigravity (agy) and the Claude Code sessions running on your computer.",
   "author": {
     "name": "Jacob Chapa",

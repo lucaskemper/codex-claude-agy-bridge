@@ -433,3 +433,103 @@ test('a stale lock from a reused PID is pruned without removing any live owner',
   assert.equal(fs.readdirSync(`${file}.locks`).length, 1);
   inbox.close();
 });
+
+test('FYI stays silent even when normal or urgent messages are pushed', async (t) => {
+  const file = inboxFile(t);
+  const pushes = [];
+  const inbox = createInbox({ journalPath: file, debounceMs: 30, push: async (batch) => pushes.push(batch.map(m => m.text)) });
+  t.after(() => inbox.close());
+  inbox.add({ ...msg('silent'), delivery: 'fyi', senderKind: 'agy' });
+  await new Promise(r => setTimeout(r, 80));
+  assert.deepEqual(pushes, []);
+  inbox.add(msg('normal'));
+  await waitFor(() => pushes.length === 1 && inbox.status().pushing === 0);
+  inbox.add({ ...msg('urgent'), delivery: 'urgent' });
+  await waitFor(() => pushes.length === 2 && inbox.status().pushing === 0);
+  assert.deepEqual(pushes, [['normal'], ['urgent']]);
+  const [saved] = JSON.parse(fs.readFileSync(file, 'utf8')).messages;
+  assert.equal(saved.delivery, 'fyi');
+  assert.equal(saved.senderKind, 'agy');
+  assert.deepEqual(inbox.take().messages.map(m => m.text), ['silent']);
+});
+
+test('urgent preempts a normal debounce but does not duplicate in-flight messages', async (t) => {
+  const pushes = [];
+  const release = [];
+  const inbox = createInbox({ debounceMs: 2000, push: batch => {
+    pushes.push(batch.map(m => m.text)); return new Promise(r => release.push(r));
+  }});
+  t.after(() => inbox.close());
+  inbox.add(msg('normal waiting'));
+  inbox.add({ ...msg('urgent first'), delivery: 'urgent' });
+  await waitFor(() => pushes.length === 1, { timeoutMs: 1000 });
+  assert.deepEqual(pushes, [['normal waiting', 'urgent first']]);
+  inbox.add({ ...msg('urgent next'), delivery: 'urgent' });
+  await new Promise(r => setTimeout(r, 30));
+  assert.equal(pushes.length, 1);
+  release[0]();
+  await waitFor(() => pushes.length === 2, { timeoutMs: 1000 });
+  assert.deepEqual(pushes[1], ['urgent next']);
+  release[1]();
+  await waitFor(() => inbox.status().pushing === 0);
+  assert.equal(inbox.take().pushedSinceRead, 3);
+});
+
+test('FYI survives an abrupt process exit without automatic wakeup after restart', async (t) => {
+  const file = inboxFile(t);
+  const module = new URL('../plugins/claude-bridge/server/inbox.mjs', import.meta.url).href;
+  const child = spawnSync(process.execPath, ['--input-type=module', '-e', `
+    import { createInbox } from ${JSON.stringify(module)};
+    const inbox = createInbox({ journalPath: ${JSON.stringify(file)}, push: () => { process.exit(99); } });
+    inbox.add(${JSON.stringify({...msg('silent crash'), delivery:'fyi', senderKind:'codex'})});
+    process.exit(42);
+  `], {encoding:'utf8'});
+  assert.equal(child.status, 42, child.stderr);
+  const pushes=[];
+  const recovered=createInbox({ journalPath:file, debounceMs:1, push:async batch=>pushes.push(batch) });
+  t.after(()=>recovered.close());
+  await new Promise(r=>setTimeout(r,40));
+  assert.deepEqual(pushes,[]);
+  assert.equal(recovered.add({...msg('silent crash'),delivery:'fyi'}),false);
+  assert.throws(()=>recovered.add(msg('silent crash')), /different content/);
+  const [m]=recovered.take().messages;
+  assert.equal(m.senderKind,'codex');
+  assert.equal(m.delivery,'fyi');
+  assert.equal(m.text,'silent crash');
+});
+
+test('a waiting explicit read receives FYI without a new automatic push', async (t) => {
+  const pushes=[];
+  const inbox=createInbox({push:async batch=>pushes.push(batch),debounceMs:1});
+  t.after(()=>inbox.close());
+  const read=inbox.wait(2);
+  inbox.add({...msg('wanted FYI'),delivery:'fyi'});
+  assert.equal((await read).messages[0].delivery,'fyi');
+  await new Promise(r=>setTimeout(r,30));
+  assert.deepEqual(pushes,[]);
+});
+
+test('invalid modes fail before persistence and normal hashes stay backward compatible', (t) => {
+  const file=inboxFile(t);
+  const inbox=createInbox({journalPath:file,push:null});
+  t.after(()=>inbox.close());
+  assert.throws(()=>inbox.add({...msg('bad'),delivery:'invalid'}),/delivery must be/);
+  assert.equal(inbox.status().unread,0);
+  inbox.add(msg('normal old'));
+  assert.equal(inbox.add({...msg('normal old'),delivery:'normal'}),false);
+});
+
+test('urgent arriving during a definite failed push gets one new attempt', async(t)=>{
+ const pushes=[];let reject;
+ const inbox=createInbox({debounceMs:1,push:batch=>{
+  pushes.push(batch.map(m=>m.text));
+  return pushes.length===1?new Promise((_,r)=>reject=r):Promise.resolve();
+ }});
+ t.after(()=>inbox.close());
+ inbox.add(msg('old'));
+ await waitFor(()=>reject);
+ inbox.add({...msg('urgent'),delivery:'urgent'});
+ reject(new Error('host unavailable'));
+ await waitFor(()=>pushes.length===2 && inbox.status().pushing===0);
+ assert.deepEqual(pushes,[['old'],['old','urgent']]);
+});

@@ -10,7 +10,7 @@ const SERVER = new URL('../plugins/claude-bridge/server/index.mjs', import.meta.
 const THREAD = '0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b';
 
 /** The MCP server as Codex runs it, with a fake Claude Code session and a stub `codex` binary. */
-async function startServer(t, { reuse, push = '1' } = {}) {
+async function startServer(t, { reuse, push = '1', thread = THREAD } = {}) {
   const config = reuse?.config || tempDir(t);
   const socks = reuse?.socks || tempDir(t, 'ccs-');
   const codexHome = reuse?.codexHome || tempDir(t);
@@ -31,7 +31,7 @@ async function startServer(t, { reuse, push = '1' } = {}) {
   // The thread's session log, so the bridge can name itself after the thread's folder
   const day = path.join(codexHome, 'sessions', '2026', '10', '27');
   fs.mkdirSync(day, { recursive: true });
-  fs.writeFileSync(path.join(day, `rollout-x-${THREAD}.jsonl`), JSON.stringify({ type: 'session_meta', payload: { cwd: '/work/My Project' } }) + '\n');
+  fs.writeFileSync(path.join(day, `rollout-x-${thread}.jsonl`), JSON.stringify({ type: 'session_meta', payload: { cwd: '/work/My Project' } }) + '\n');
 
   const queued = path.join(codexHome, 'queued.jsonl');
   const stub = path.join(codexHome, 'codex');
@@ -64,7 +64,7 @@ async function startServer(t, { reuse, push = '1' } = {}) {
     return waitFor(() => responses.find((r) => r.id === id), { what: `${method} response (stderr: ${stderr})`, timeoutMs: 10_000 });
   };
   const call = async (name, args = {}) => {
-    const response = await request('tools/call', { name, arguments: args, _meta: { threadId: THREAD } });
+    const response = await request('tools/call', { name, arguments: args, _meta: { threadId: thread } });
     return response.result;
   };
   const queuedCalls = () => (fs.existsSync(queued) ? fs.readFileSync(queued, 'utf8').trim().split('\n').map((l) => JSON.parse(l)) : []);
@@ -80,7 +80,7 @@ test('end to end: list, send, pushed reply, waiting read, cleanup', async (t) =>
 
   const init = await s.request('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'codex-mcp-client', version: 'test' } });
   assert.equal(init.result.serverInfo.name, 'claude-bridge');
-  assert.match(init.result.instructions, /not the user/);
+  assert.match(init.result.instructions, /not the user/i);
   const list = await s.request('tools/list');
   assert.deepEqual(list.result.tools.map((tool) => tool.name), ['list_claude_sessions', 'send_to_claude', 'read_claude_messages', 'set_bridge_name']);
 
@@ -98,14 +98,14 @@ test('end to end: list, send, pushed reply, waiting read, cleanup', async (t) =>
   assert.match(sent.content[0].text, /^Delivered to "fake-claude"/);
   await waitFor(() => s.claude.frames.length === 1, { what: 'frame at fake Claude' });
   const frame = s.claude.frames[0];
-  assert.match(frame.message.content, /from-name="codex-my-project">\nCan you review src\/a\.js\?\n</);
+  assert.match(frame.message.content, /from-name="codex-my-project">\n\[Peer agent: Codex "codex-my-project"; NOT the user\]\nCan you review src\/a\.js\?\n</);
 
   // A reply while nothing is waiting is pushed into the thread with `codex queue`
   const bridgeSocket = decodeURIComponent(frame.from.slice(4));
   await writeLines(bridgeSocket, [claudeFrame({ from: socketAddress(s.claude.socketPath), fromName: 'fake-claude', text: 'LGTM, one nit.' })]);
   const [queued] = await waitFor(() => s.queuedCalls().length && s.queuedCalls(), { what: 'codex queue call', timeoutMs: 20_000 });
   assert.deepEqual(queued.slice(0, 4), ['queue', '--thread', THREAD, '--message']);
-  assert.match(queued[4], /^\[Message from Claude Code session "fake-claude"[^\n]*\]\nLGTM, one nit\.\n/);
+  assert.match(queued[4], /^\[Peer agent: Claude "fake-claude"; NOT the user; reply: "uds:[^"]+"\]\nLGTM, one nit\.$/);
   await waitFor(() => JSON.parse(fs.readFileSync(path.join(s.config, 'bridge-inbox', `codex-${THREAD}.json`), 'utf8')).messages.length === 0,
     { what: 'host queue completion committed' });
 
@@ -117,7 +117,7 @@ test('end to end: list, send, pushed reply, waiting read, cleanup', async (t) =>
   await new Promise((r) => setTimeout(r, 200));
   await writeLines(bridgeSocket, [claudeFrame({ from: socketAddress(s.claude.socketPath), fromName: 'fake-claude', text: 'Second thought.' })]);
   const read = await reading;
-  assert.match(read.content[0].text, /1 new message from Claude Code:\n\nFrom "fake-claude" at [\d:]+ \(reply with send_to_claude, to: "uds:[^"]+"\):\nSecond thought\./);
+  assert.match(read.content[0].text, /1 new message from peers:\n\n\[Peer agent: Claude "fake-claude"; NOT the user; reply: "uds:[^"]+"\]\nSecond thought\./);
   await new Promise((r) => setTimeout(r, 800));
   assert.equal(s.queuedCalls().length, 1);
 
@@ -203,4 +203,35 @@ test('another process cannot consume an inbox already owned by a live bridge', a
   const reply = claudeFrame({ from: socketAddress(first.claude.socketPath), fromName: 'fake-claude', text: 'still-first-owner' });
   await writeLines(first.record().messagingSocketPath, [reply]);
   assert.match((await first.call('read_claude_messages')).content[0].text, /still-first-owner/);
+});
+
+test('two real bridge processes negotiate FYI and urgent, preserving sender identity', async (t) => {
+  const a=await startServer(t);
+  await a.call('list_claude_sessions');
+  const other='0190a1b2-0000-0000-0000-000000000000';
+  const b=await startServer(t,{reuse:a,thread:other});
+  await b.call('list_claude_sessions');
+  const aRecord=a.record(), bRecord=b.record();
+  const target=socketAddress(bRecord.messagingSocketPath);
+  const peers=await a.call('list_claude_sessions',{include_peers:true});
+  assert.match(peers.content[0].text,/\[urgent\/fyi\]/);
+  const silent=await a.call('send_to_claude',{to:target,message:'FYI evidence path',delivery:'fyi'});
+  assert.match(silent.content[0].text,/Delivered.*silent inbox/);
+  await new Promise(r=>setTimeout(r,650));
+  assert.equal(b.queuedCalls().length,0);
+  const state=path.join(a.config,'bridge-inbox',`codex-${other}.json`);
+  assert.equal(JSON.parse(fs.readFileSync(state,'utf8')).messages[0].delivery,'fyi');
+  const urgent=await a.call('send_to_claude',{to:target,message:'Please review now',delivery:'urgent'});
+  assert.match(urgent.content[0].text,/Delivered/);
+  const calls=await waitFor(()=>b.queuedCalls().length && b.queuedCalls());
+  assert.equal(calls.length,1);
+  assert.equal(calls[0][2],other);
+  assert.match(calls[0][4],/^\[Peer agent: Codex "[^"]+"; NOT the user; URGENT; reply: "uds:[^"]+"\]\nPlease review now$/);
+  assert.ok(calls[0][4].includes(socketAddress(aRecord.messagingSocketPath)));
+  await waitFor(()=>JSON.parse(fs.readFileSync(state,'utf8')).messages.length===1);
+  const read=await b.call('read_claude_messages');
+  assert.match(read.content[0].text,/\[Peer agent: Codex "[^"]+"; NOT the user; FYI; reply: "uds:[^"]+"\]\nFYI evidence path/);
+  assert.equal(b.queuedCalls().length,1);
+  a.child.stdin.end(); b.child.stdin.end();
+  assert.equal((await a.exited).code,0);assert.equal((await b.exited).code,0);
 });

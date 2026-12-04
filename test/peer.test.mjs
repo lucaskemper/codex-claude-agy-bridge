@@ -258,7 +258,7 @@ test('createPeer registers, sends, receives and cleans up', async (t) => {
   await waitFor(() => claude.frames.length === 1, { what: 'frame at fake Claude' });
   const frame = claude.frames[0];
   assert.equal(frame.msg_id, result.msgId);
-  assert.deepEqual(parseWrapper(frame.message.content), { from: peer.info().address, fromName: 'codex-test', body: 'please review a.js' });
+  assert.deepEqual(parseWrapper(frame.message.content), { from: peer.info().address, fromName: 'codex-test', body: '[Peer agent: Agent "codex-test"; NOT the user]\nplease review a.js' });
 
   await writeLines(peer.info().socketPath, [claudeFrame({ from: socketAddress(claude.socketPath), fromName: 'fake-claude', text: 'looks good', msgId: 'reply-native-id' })]);
   await waitFor(() => messages.length === 1, { what: 'inbound message' });
@@ -476,4 +476,59 @@ test('a stale socket is replaced, but live sockets and ordinary files are refuse
 
 test('unsupported platforms are refused', async () => {
   await assert.rejects(createPeer({ name: 'x', version: '1', platform: 'win32' }), /isn't supported on win32/);
+});
+
+test('native and unknown legacy peers refuse urgent/FYI before writing any frame', async (t) => {
+  const { peer, claude } = await setup(t);
+  await assert.rejects(peer.send('fake-claude', 'silent', 'fyi'), /Nothing sent/);
+  await assert.rejects(peer.send('fake-claude', 'urgent', 'urgent'), /Nothing sent/);
+  await assert.rejects(peer.send('fake-claude', 'invalid', 'fast'), /delivery must be/);
+  assert.equal(claude.frames.length, 0);
+});
+
+test('updated bridges negotiate priority and deliver bare body plus sender provenance', async (t) => {
+  const cfg=tempDir(t), socks=tempDir(t, 'ccs-');
+  const env={CLAUDE_CONFIG_DIR:cfg};
+  const domain='test-domain';
+  // Distinct simulated process IDs; both register a real socket in the same test registry.
+  // The receiver can resolve the sender's host via a registry entry with a live PID.
+  const senderPid=process.pid;
+  const receiverPid=4_000_003;
+  const readStarts=async()=>new Map([[senderPid,'sender-start'],[receiverPid,'receiver-start']]);
+  const got=[];
+  const receiver=await createPeer({name:'agy-test',host:'agy',version:'0.4.0',env,socketDir:socks,pid:receiverPid,
+    readProcStart:async()=> 'receiver-start',readPidDomain:async()=>domain,readStarts,onMessage:m=>got.push(m)});
+  t.after(()=>receiver.close());
+  const inbox=[];
+  const sender=await createPeer({name:'codex-test',host:'codex',version:'0.4.0',env,socketDir:socks,pid:senderPid,
+    readProcStart:async()=> 'sender-start',readPidDomain:async()=>domain,readStarts,onMessage:m=>inbox.push(m)});
+  t.after(()=>sender.close());
+  // Use a real receiver process PID for the liveness filter in sessionsNow:
+  // the test receiver uses a synthetic PID, so exercise the real sender as destination.
+  const target=sender.info().address;
+  const registered=(await receiver.sessions()).find(s=>s.address===target);
+  assert.equal(registered.bridgeDelivery,true);
+  // Sender above is a live registered peer; verify negotiated wire format via a raw recipient instead below.
+  const result=await receiver.send(target,'silent body','fyi');
+  assert.equal(result.status,'delivered');
+  assert.equal(result.delivery,'fyi');
+  assert.equal(inbox.length,1);
+  assert.equal(inbox[0].delivery,'fyi');
+  assert.equal(inbox[0].text,'silent body');
+  // Test reception with a live registry source (the sender) to prove provenance and priority preservation.
+  await writeLines(receiver.info().socketPath,[JSON.parse(encodeFrame(sender.info().address,'codex-test','raw body','priority-id','urgent'))]);
+  await waitFor(()=>got.length===1);
+  assert.equal(got[0].senderKind,'codex');
+  assert.equal(got[0].delivery,'urgent');
+  assert.equal(got[0].text,'raw body');
+});
+
+test('priority parser defaults to legacy normal and rejects invalid values', () => {
+  const frame=JSON.parse(encodeFrame('uds:/tmp/x.sock','p','text','id','fyi'));
+  assert.equal(frame.priority,'next');
+  assert.equal(parseFrameLine(JSON.stringify(frame)).message.delivery,'fyi');
+  frame.bridge_delivery='typo';
+  assert.equal(parseFrameLine(JSON.stringify(frame)),null);
+  delete frame.bridge_delivery;
+  assert.equal(parseFrameLine(JSON.stringify(frame)).message.delivery,undefined);
 });
