@@ -166,8 +166,12 @@ export function registryDirFor(env = process.env) {
 /** Every well-formed record in the registry, live or not. */
 export function readRecords(registryDir) {
   let files;
+  let privateRegistry;
   try {
     checkDirectory(registryDir);
+    // Native Claude records can be 0664. Group write bits are harmless only
+    // inside an owned directory inaccessible to other users.
+    privateRegistry = (fs.lstatSync(registryDir).mode & 0o077) === 0;
     files = fs.readdirSync(registryDir).filter((f) => /^\d+\.json$/.test(f));
   } catch {
     return [];
@@ -176,7 +180,7 @@ export function readRecords(registryDir) {
     try {
       const filePath = path.join(registryDir, file);
       const stat = fs.lstatSync(filePath);
-      if (!stat.isFile() || stat.size > MAX_RECORD_BYTES || !ownedByUs(stat) || (stat.mode & 0o022)) return [];
+      if (!stat.isFile() || stat.size > MAX_RECORD_BYTES || !ownedByUs(stat) || (stat.mode & 0o002) || (!privateRegistry && (stat.mode & 0o020))) return [];
       const record = JSON.parse(fs.readFileSync(filePath, 'utf8'));
       return record && Number.isSafeInteger(record.pid) && record.pid > 0 && file === `${record.pid}.json` &&
         validSocketPath(record.messagingSocketPath) &&
