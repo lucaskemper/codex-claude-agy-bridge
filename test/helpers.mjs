@@ -4,8 +4,38 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 
+const fixtureCleanups = new WeakMap();
+
+/** Register resource cleanup before any temporary-directory removal hooks. */
+export function fixtureCleanup(t) {
+  if (fixtureCleanups.has(t)) return fixtureCleanups.get(t);
+  const tasks = [];
+  let closed = false;
+  const cleanup = {
+    add(task) {
+      if (closed) throw new Error('Cannot add a fixture resource after cleanup.');
+      tasks.push(task);
+    },
+    async close() {
+      if (closed) return;
+      closed = true;
+      const errors = [];
+      // Dependents are registered after their providers. Close dependents first,
+      // and finish all resource cleanup before removing any fixture directory.
+      for (const task of tasks.reverse()) {
+        try { await task(); } catch (err) { errors.push(err); }
+      }
+      if (errors.length) throw new AggregateError(errors, 'Fixture resource cleanup failed.');
+    },
+  };
+  fixtureCleanups.set(t, cleanup);
+  t.after(() => cleanup.close());
+  return cleanup;
+}
+
 /** A fresh temp folder, short enough for Unix socket paths (about 104 bytes max). */
 export function tempDir(t, prefix = 'ccb-') {
+  fixtureCleanup(t);
   const dir = fs.realpathSync(fs.mkdtempSync(path.join(process.platform === 'darwin' ? '/tmp' : os.tmpdir(), prefix)));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   return dir;
@@ -36,7 +66,10 @@ export async function deadPid() {
  */
 export async function fakeClaude(t, socketPath, onFrame) {
   const frames = [];
+  const connections = new Set();
   const server = net.createServer((conn) => {
+    connections.add(conn);
+    conn.once('close', () => connections.delete(conn));
     let buffer = '';
     conn.setEncoding('utf8');
     conn.on('data', (chunk) => {
@@ -58,9 +91,15 @@ export async function fakeClaude(t, socketPath, onFrame) {
     });
     conn.on('error', () => {});
   });
-  await new Promise((r) => server.listen(socketPath, r));
+  fixtureCleanup(t).add(async () => {
+    for (const conn of connections) conn.destroy();
+    await new Promise(resolve => server.close(() => resolve()));
+  });
+  await new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(socketPath, resolve);
+  });
   fs.chmodSync(socketPath, 0o600);
-  t.after(() => server.close());
   return { frames, socketPath };
 }
 

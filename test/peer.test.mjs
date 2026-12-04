@@ -172,6 +172,29 @@ test('naming helpers', () => {
   assert.equal(uniqueName('codex-x', [{ name: 'codex-x' }, { name: 'codex-x-2' }]), 'codex-x-3');
   assert.equal(uniqueName('codex-y', [{ name: 'codex-x' }]), 'codex-y');
   assert.equal(socketDirFor([{ claude: true, socketPath: '/run/a/1.sock' }, { claude: false, socketPath: '/x/2.sock' }]), '/run/a');
+});
+
+test('cold socket discovery uses only an owned private native runtime directory', (t) => {
+  if (process.platform !== 'linux') {
+    assert.equal(socketDirFor([]), '/tmp/cc-socks');
+    return;
+  }
+  const runtime = `/run/user/${process.getuid()}`;
+  const originalStat = fs.lstatSync;
+  let stat = { isDirectory: () => true, isSymbolicLink: () => false, uid: process.getuid(), mode: 0o40700 };
+  t.mock.method(fs, 'lstatSync', (file, ...args) => {
+    if (file !== runtime) return originalStat(file, ...args);
+    if (stat instanceof Error) throw stat;
+    return stat;
+  });
+  assert.equal(socketDirFor([]), path.join(runtime, 'cc-socks'));
+  // Observed native sessions take priority over any cold-start rule.
+  assert.equal(socketDirFor([{ claude: true, socketPath: '/observed/1.sock' }]), '/observed');
+  for (const change of [{ mode: 0o40755 }, { uid: process.getuid() + 1 }, { isSymbolicLink: () => true }, { isDirectory: () => false }]) {
+    stat = { isDirectory: () => true, isSymbolicLink: () => false, uid: process.getuid(), mode: 0o40700, ...change };
+    assert.equal(socketDirFor([]), '/tmp/cc-socks');
+  }
+  stat = Object.assign(new Error('missing'), { code: 'ENOENT' });
   assert.equal(socketDirFor([]), '/tmp/cc-socks');
 });
 
@@ -486,6 +509,18 @@ test('native and unknown legacy peers refuse urgent/FYI before writing any frame
   assert.equal(claude.frames.length, 0);
 });
 
+test('internal native forwarding preserves the original sender envelope and native receipt address', async (t) => {
+  const { peer, claude } = await setup(t, undefined, { host: 'claude' });
+  const original = '[Peer agent: Antigravity "acquisition"; NOT the user; reply: "bridge:agy:11111111-2222-3333-4444-555555555555"]\nOriginal evidence';
+  const result = await peer.send('fake-claude', original, 'normal', { forwarded: true });
+  assert.equal(result.status, 'delivered');
+  const frame = claude.frames.find(item => item.type === 'user');
+  assert.equal(parseWrapper(frame.message.content).body, original);
+  assert.equal(frame.from, peer.info().address);
+  assert.ok(frame.from.startsWith('uds:'));
+  assert.doesNotMatch(parseWrapper(frame.message.content).body, /Peer agent: Claude/);
+});
+
 test('updated bridges negotiate priority and deliver bare body plus sender provenance', async (t) => {
   const cfg=tempDir(t), socks=tempDir(t, 'ccs-');
   const env={CLAUDE_CONFIG_DIR:cfg};
@@ -500,7 +535,8 @@ test('updated bridges negotiate priority and deliver bare body plus sender prove
     readProcStart:async()=> 'receiver-start',readPidDomain:async()=>domain,readStarts,onMessage:m=>got.push(m)});
   t.after(()=>receiver.close());
   const inbox=[];
-  const sender=await createPeer({name:'codex-test',host:'codex',version:'0.4.0',env,socketDir:socks,pid:senderPid,
+  const senderId='11111111-2222-3333-4444-555555555555';
+  const sender=await createPeer({name:'codex-test',host:'codex',sessionId:senderId,version:'0.5.0',env,socketDir:socks,pid:senderPid,
     readProcStart:async()=> 'sender-start',readPidDomain:async()=>domain,readStarts,onMessage:m=>inbox.push(m)});
   t.after(()=>sender.close());
   // Use a real receiver process PID for the liveness filter in sessionsNow:
@@ -519,6 +555,7 @@ test('updated bridges negotiate priority and deliver bare body plus sender prove
   await writeLines(receiver.info().socketPath,[JSON.parse(encodeFrame(sender.info().address,'codex-test','raw body','priority-id','urgent'))]);
   await waitFor(()=>got.length===1);
   assert.equal(got[0].senderKind,'codex');
+  assert.equal(got[0].from,`bridge:codex:${senderId}`);
   assert.equal(got[0].delivery,'urgent');
   assert.equal(got[0].text,'raw body');
 });

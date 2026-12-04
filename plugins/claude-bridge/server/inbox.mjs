@@ -2,6 +2,7 @@
  * Persist accepted messages before acknowledging them and remove them only after a
  * successful host queue or inbox read. A crash after host acceptance but before the
  * durable completion can redeliver a message; this is not an exactly-once protocol.
+ * Once an ambiguous/held outcome is observed, its no-retry state is durable too.
  */
 import { createHash, randomUUID } from 'node:crypto';
 import path from 'node:path';
@@ -41,12 +42,24 @@ function copyMessage(message) {
  * unread. enablePersistence(path) must run before accepting a message; the path is
  * immutable and exclusively locked until close(). Recovered messages use the same
  * debounce as new arrivals. maxReceipts bounds persisted duplicate suppression.
+ * pushSize(messages) measures the complete host payload, including formatting, in
+ * bytes. With maxPushBytes, oversized single messages stay available for a manual
+ * read while eligible messages drain in bounded, ordered batches.
+ * onSpaceAvailable() runs after a durable read/push frees entries, so an upstream
+ * mailbox can retry its blocked drain without a new message or a polling loop.
  */
 export function createInbox({ push, debounceMs = PUSH_DEBOUNCE_MS, onPushError, journalPath,
-  maxMessages = DEFAULT_MAX_MESSAGES, maxBytes = DEFAULT_MAX_BYTES, maxReceipts = DEFAULT_MAX_MESSAGES } = {}) {
+  maxMessages = DEFAULT_MAX_MESSAGES, maxBytes = DEFAULT_MAX_BYTES, maxReceipts = DEFAULT_MAX_MESSAGES,
+  pushSize, maxPushBytes = Infinity, onSpaceAvailable } = {}) {
   if (![maxMessages, maxBytes, maxReceipts].every((n) => Number.isSafeInteger(n) && n > 0) || maxReceipts < maxMessages) {
     throw new Error('Inbox limits must be positive integers; maxReceipts must cover maxMessages');
   }
+  if ((maxPushBytes !== Infinity && (!Number.isSafeInteger(maxPushBytes) || maxPushBytes <= 0)) ||
+      (pushSize !== undefined && typeof pushSize !== 'function') ||
+      (maxPushBytes !== Infinity && !pushSize)) {
+    throw new Error('maxPushBytes must be a positive integer and requires a pushSize function');
+  }
+  if (onSpaceAvailable !== undefined && typeof onSpaceAvailable !== 'function') throw new Error('onSpaceAvailable must be a function');
   let pending = [];
   let receipts = new Map();
   const notices = [];
@@ -57,10 +70,14 @@ export function createInbox({ push, debounceMs = PUSH_DEBOUNCE_MS, onPushError, 
   let timerUrgent = false;
   let activeBatch;
   const uncertain = new Set();
+  const oversized = new Set();
+  const failedAt = new Map();
+  let arrivalGeneration = 0;
   let pushedSinceRead = 0;
   let lastPushError;
   let store;
   let storagePath;
+  let uncertaintyDirty = false;
   let closed = false;
   let used = false;
 
@@ -69,14 +86,43 @@ export function createInbox({ push, debounceMs = PUSH_DEBOUNCE_MS, onPushError, 
     for (const resolve of waiters) resolve();
     waiters.clear();
   };
-  const snapshot = (messages = pending, seen = receipts) => ({ version: 1, messages, receipts: [...seen] });
+  const snapshot = (messages = pending, seen = receipts) => ({
+    version: 2,
+    // Reserving a false flag on acceptance ensures marking a message uncertain
+    // cannot overflow an otherwise full snapshot: JSON true is shorter than false.
+    messages: messages.map((message) => ({ ...message, pushUncertain: uncertain.has(messageKey(message)) })),
+    receipts: [...seen],
+  });
   const persist = (messages, seen) => {
     const state = snapshot(messages, seen);
     if (Buffer.byteLength(JSON.stringify(state) + '\n') > maxBytes) throw new Error(`Inbox exceeds its ${maxBytes}-byte limit`);
     store?.save(state);
+    uncertaintyDirty = false;
   };
   const available = () => activeBatch ? pending.filter((m) => !activeBatch.has(messageKey(m))) : pending;
-  const pushable = () => pending.filter((m) => m.delivery !== 'fyi' && !uncertain.has(messageKey(m)));
+  const pushable = () => pending.filter((m) => {
+    const key = messageKey(m);
+    return m.delivery !== 'fyi' && !uncertain.has(key) && !oversized.has(key) && failedAt.get(key) !== arrivalGeneration;
+  });
+  const nextBatch = (candidates = pushable()) => {
+    if (maxPushBytes === Infinity) return candidates;
+    const size = (messages) => {
+      const bytes = pushSize(messages);
+      if (!Number.isSafeInteger(bytes) || bytes < 0) throw new Error('pushSize must return a nonnegative byte count');
+      return bytes;
+    };
+    let batch = [];
+    for (const message of candidates) {
+      if (size([message]) > maxPushBytes) {
+        oversized.add(messageKey(message));
+        continue;
+      }
+      const next = [...batch, message];
+      if (size(next) > maxPushBytes) break;
+      batch = next;
+    }
+    return batch;
+  };
   const schedule = () => {
     if (closed || !push || activeBatch || waiters.size) return;
     const batch = pushable();
@@ -93,17 +139,36 @@ export function createInbox({ push, debounceMs = PUSH_DEBOUNCE_MS, onPushError, 
     lastPushError = err?.message ?? String(err);
     try { onPushError?.(lastPushError); } catch { /* diagnostics must not lose a message */ }
   };
+  const notifySpaceAvailable = () => {
+    if (!onSpaceAvailable || closed) return;
+    const failed = (err) => reportPushError(new Error(`Queue space notification failed: ${err?.message ?? err}`));
+    try {
+      const result = onSpaceAvailable();
+      if (typeof result?.then === 'function') Promise.resolve(result).catch(failed);
+    } catch (err) { failed(err); }
+  };
 
   async function flush() {
     timer = undefined;
     timerUrgent = false;
     if (closed || !push || activeBatch || waiters.size) return;
-    const batch = pushable().map((m) => ({ ...m }));
+    let batch;
+    try {
+      batch = nextBatch().map((m) => ({ ...m }));
+    } catch (err) {
+      // A formatting failure must not reject an already-durable acceptance or
+      // escape a timer as an unhandled rejection. A new arrival may retry it.
+      for (const message of pushable()) failedAt.set(messageKey(message), arrivalGeneration);
+      reportPushError(err);
+      wake();
+      return;
+    }
     if (!batch.length) return;
     const batchKeys = new Set(batch.map(messageKey));
+    const attemptedGeneration = arrivalGeneration;
     activeBatch = batchKeys;
-    let succeeded = false;
     let hostAccepted = false;
+    let freedSpace = false;
     try {
       await push(batch);
       hostAccepted = true;
@@ -111,22 +176,38 @@ export function createInbox({ push, debounceMs = PUSH_DEBOUNCE_MS, onPushError, 
       const remaining = pending.filter((m) => !batchKeys.has(messageKey(m)));
       persist(remaining, receipts);
       pending = remaining;
+      for (const key of batchKeys) failedAt.delete(key);
       pushedSinceRead += batch.length;
       lastPushError = undefined;
-      succeeded = true;
+      freedSpace = true;
     } catch (err) {
       if (!closed) {
+        for (const key of batchKeys) failedAt.set(key, attemptedGeneration);
         if (hostAccepted || err?.deliveryUncertain) {
           for (const key of batchKeys) uncertain.add(key);
+          uncertaintyDirty = true;
+          try {
+            persist(pending, receipts);
+          } catch (storageError) {
+            // A broken disk cannot be made durable by the bridge. Preserve the
+            // in-memory suppression, retry only saving it on the next commit or
+            // close, and explicitly report the remaining restart ambiguity.
+            reportPushError(new Error(`${err?.message ?? err}; could not persist no-retry state: ${storageError.message}; restart may replay these messages`));
+            return;
+          }
         }
         reportPushError(err);
       }
     } finally {
       activeBatch = undefined;
       wake();
-      // Do not loop/retry uncertain failures automatically. New messages or reads
-      // can recover them; a successful batch allows the next queued batch through.
-      if (succeeded || [...batchKeys].every((key) => uncertain.has(key)) || pushable().some(m => !batchKeys.has(messageKey(m)))) schedule();
+      // This notification cannot turn a committed delivery into a failed push.
+      if (freedSpace) notifySpaceAvailable();
+      // Later batches can drain after a failure. Definite failures retry only
+      // after a new normal/urgent arrival, never merely because a bounded batch
+      // left more pending work. Observed uncertain delivery never auto-retries,
+      // including after restart when its no-retry state was successfully saved.
+      schedule();
     }
   }
 
@@ -145,7 +226,7 @@ export function createInbox({ push, debounceMs = PUSH_DEBOUNCE_MS, onPushError, 
         if (candidate.initial !== undefined) {
           let state;
           try { state = JSON.parse(candidate.initial); } catch { throw new Error(`Corrupt inbox snapshot: ${file}`); }
-          if (!state || state.version !== 1 || !Array.isArray(state.messages) || !Array.isArray(state.receipts) ||
+          if (!state || ![1, 2].includes(state.version) || !Array.isArray(state.messages) || !Array.isArray(state.receipts) ||
               state.messages.length > maxMessages || state.receipts.length > maxReceipts) {
             throw new Error(`Invalid inbox snapshot: ${file}`);
           }
@@ -164,8 +245,18 @@ export function createInbox({ push, debounceMs = PUSH_DEBOUNCE_MS, onPushError, 
             if (keys.has(key) || recoveredReceipts.get(key) !== fingerprint(message)) throw new Error(`Invalid inbox message receipts: ${file}`);
             keys.add(key);
           }
+          const recoveredUncertain = new Set();
+          for (const message of state.messages) {
+            if (state.version === 2 && typeof message.pushUncertain !== 'boolean') throw new Error(`Invalid inbox no-retry state: ${file}`);
+            if (state.version === 1 && message.pushUncertain !== undefined) throw new Error(`Invalid legacy inbox no-retry state: ${file}`);
+            if (message.pushUncertain === true) recoveredUncertain.add(messageKey(message));
+          }
           pending = recovered;
           receipts = recoveredReceipts;
+          for (const key of recoveredUncertain) uncertain.add(key);
+          // Reserve the v2 fields before attempting delivery of legacy state.
+          // Refuse an over-limit migration instead of silently dropping metadata.
+          if (state.version === 1) candidate.save(snapshot());
         } else {
           candidate.save(snapshot());
         }
@@ -201,6 +292,7 @@ export function createInbox({ push, debounceMs = PUSH_DEBOUNCE_MS, onPushError, 
       persist(next, seen); // synchronous and durable before caller can acknowledge
       pending = next;
       receipts = seen;
+      if (accepted.delivery !== 'fyi') arrivalGeneration++;
       if (waiters.size) wake();
       else if (accepted.delivery !== 'fyi') schedule();
       return true;
@@ -219,24 +311,45 @@ export function createInbox({ push, debounceMs = PUSH_DEBOUNCE_MS, onPushError, 
       wake();
     },
 
-    /** In-flight pushes are reserved until success/failure; reads cannot duplicate them. */
-    take() {
+    /**
+     * In-flight pushes are reserved until success/failure; reads cannot duplicate
+     * them. A native turn hook may consume one automatic-sized batch, preserving
+     * FYI, uncertain messages, notices and counters for an explicit MCP read.
+     */
+    take({ autoOnly = false } = {}) {
       ensureOpen();
-      const messages = available();
+      if (typeof autoOnly !== 'boolean') throw new Error('autoOnly must be a boolean');
+      const messages = autoOnly
+        ? nextBatch(pushable().filter(message => !activeBatch?.has(messageKey(message))))
+        : available();
       const unconfirmed = messages.filter((m) => uncertain.has(messageKey(m))).length;
+      const tooLarge = messages.filter((m) => oversized.has(messageKey(m))).length;
       if (messages.length) {
-        const remaining = activeBatch ? pending.filter((m) => activeBatch.has(messageKey(m))) : [];
+        const takenKeys = new Set(messages.map(messageKey));
+        const remaining = pending.filter(message => !takenKeys.has(messageKey(message)));
         persist(remaining, receipts);
         pending = remaining;
-        for (const message of messages) uncertain.delete(messageKey(message));
+        for (const message of messages) {
+          const key = messageKey(message);
+          uncertain.delete(key);
+          oversized.delete(key);
+          failedAt.delete(key);
+        }
+      }
+      if (autoOnly) {
+        const taken = { messages: messages.map(message => ({ ...message })), notices: [], pushedSinceRead: 0 };
+        if (messages.length) notifySpaceAvailable();
+        return taken;
       }
       const updates = notices.splice(0);
       if (noticeOverflow) updates.push(`${noticeOverflow} additional delivery updates exceeded inbox notice limits; their text was not retained.`);
       noticeBytes = 0;
       noticeOverflow = 0;
       const taken = { messages: messages.map((m) => ({ ...m })), notices: updates, pushedSinceRead,
-        ...(activeBatch?.size && { pushing: activeBatch.size }), ...(unconfirmed && { unconfirmed }) };
+        ...(activeBatch?.size && { pushing: activeBatch.size }), ...(unconfirmed && { unconfirmed }),
+        ...(tooLarge && { oversized: tooLarge }) };
       pushedSinceRead = 0;
+      if (messages.length) notifySpaceAvailable();
       return taken;
     },
 
@@ -264,13 +377,18 @@ export function createInbox({ push, debounceMs = PUSH_DEBOUNCE_MS, onPushError, 
     },
 
     status: () => ({ unread: available().length, notices: notices.length + (noticeOverflow ? 1 : 0), waiting: waiters.size,
-      pushing: activeBatch?.size ?? 0, unconfirmed: uncertain.size, lastPushError }),
+      pushing: activeBatch?.size ?? 0, unconfirmed: uncertain.size, lastPushError,
+      ...(oversized.size && { oversized: oversized.size }) }),
 
     close() {
       if (closed) return;
       closed = true;
       clearTimeout(timer);
       wake();
+      if (uncertaintyDirty && store) {
+        try { persist(pending, receipts); }
+        catch (err) { reportPushError(new Error(`Could not persist no-retry state during shutdown: ${err.message}; restart may replay these messages`)); }
+      }
       store?.close();
     },
   };

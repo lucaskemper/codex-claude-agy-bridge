@@ -1,0 +1,14 @@
+{
+  "name": "codex-claude-agy-bridge",
+  "owner": {
+    "name": "Lucas Kemper"
+  },
+  "description": "Direct peer messaging between local Claude Code, Codex and Antigravity sessions.",
+  "plugins": [
+    {
+      "name": "agent-bridge",
+      "source": "./plugins/claude-bridge",
+      "description": "Durable local peer messaging with automatic session registration and explicit sender identity."
+    }
+  ]
+}

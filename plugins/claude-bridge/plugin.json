@@ -1,6 +1,6 @@
 {
   "name": "claude-bridge",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "description": "Two-way chat between Antigravity (agy) and the Claude Code sessions running on your computer.",
   "author": {
     "name": "Jacob Chapa",
@@ -8,5 +8,10 @@
   },
   "homepage": "https://github.com/lucaskemper/codex-claude-agy-bridge",
   "repository": "https://github.com/lucaskemper/codex-claude-agy-bridge",
-  "logo": "assets/icon.svg"
+  "logo": "assets/icon.svg",
+  "extensions": {
+    "com.openai": {
+      "hooks": "./hooks/codex.json"
+    }
+  }
 }

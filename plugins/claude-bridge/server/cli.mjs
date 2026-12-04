@@ -77,7 +77,7 @@ async function ensureDaemon(conversationId, cwd) {
 }
 
 /** One bounded request/response. The deadline includes a requested blocking read. */
-export function callControl(ctrlPath, payload, { timeoutMs = Math.max(35_000, (payload.args?.wait_seconds ?? 0) * 1000 + 5000), maxResponseBytes = MAX_RESPONSE_BYTES } = {}) {
+export function callControl(ctrlPath, payload, { timeoutMs = Math.max(35_000, (payload.args?.wait_seconds ?? 0) * 1000 + 5000), maxResponseBytes = MAX_RESPONSE_BYTES, signal } = {}) {
   return new Promise((resolve, reject) => {
     const conn = net.createConnection(ctrlPath);
     let buf = '';
@@ -87,11 +87,15 @@ export function callControl(ctrlPath, payload, { timeoutMs = Math.max(35_000, (p
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      signal?.removeEventListener('abort', abort);
       conn.destroy();
       if (err) reject(err);
       else resolve(value);
     };
     const timer = setTimeout(() => finish(new Error('Timed out waiting for bridge daemon; a send may already have been accepted.')), timeoutMs);
+    const abort = () => finish(new Error('Bridge request cancelled; a send may already have been accepted.'));
+    signal?.addEventListener('abort', abort, { once: true });
+    if (signal?.aborted) { abort(); return; }
     conn.setEncoding('utf8');
     conn.once('connect', () => conn.write(JSON.stringify(payload) + '\n'));
     conn.on('data', (chunk) => {

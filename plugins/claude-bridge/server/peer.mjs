@@ -18,6 +18,7 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { randomUUID } from 'node:crypto';
 import { DELIVERY_CAPABILITY, deliveryMode, formatPeerMessage } from './message.mjs';
+import { listMailboxSessions, parseMailboxAddress, enqueueMailbox } from './mailbox.mjs';
 
 const execFileAsync = promisify(execFile);
 
@@ -300,6 +301,11 @@ export async function listSessions({ env = process.env, platform = process.platf
     .filter((r) => typeof r.procStart !== 'string' || (starts.has(r.pid) && typeof starts.get(r.pid) === 'string' && sameStart(starts.get(r.pid), r.procStart)))
     .map((r) => ({
       pid: r.pid,
+      procStart: r.procStart,
+      sessionId: typeof r.sessionId === 'string' ? r.sessionId : undefined,
+      bridgeSessionId: typeof r.bridgeSessionId === 'string' ? r.bridgeSessionId : undefined,
+      host: typeof r.kind === 'string' ? 'claude' : ['codex', 'agy', 'claude'].includes(r.bridgeHost) ? r.bridgeHost : undefined,
+      wakeMode: ['native', 'next-turn', 'manual'].includes(r.bridgeWakeMode) ? r.bridgeWakeMode : undefined,
       name: typeof r.name === 'string' ? r.name : undefined,
       cwd: typeof r.cwd === 'string' ? r.cwd : undefined,
       status: typeof r.status === 'string' ? r.status : undefined,
@@ -320,6 +326,13 @@ export async function listSessions({ env = process.env, platform = process.platf
  */
 export function resolveTarget(to, sessions) {
   const target = String(to ?? '').trim();
+  if (target.startsWith('bridge:')) {
+    const identity = parseMailboxAddress(target);
+    if (!identity) throw new Error('Invalid stable bridge address; use bridge:host:full-UUID.');
+    const found = sessions.find(s => s.address === identity.address);
+    if (!found) throw new Error('Unknown bridge session. It must register its exact identity before receiving offline messages.');
+    return found;
+  }
   const socketPath = socketPathOf(target);
   if (socketPath) {
     return sessions.find((s) => s.socketPath === socketPath) ?? { socketPath, address: target, claude: false };
@@ -363,7 +376,18 @@ export function socketDirFor(sessions) {
     const dir = path.dirname(s.socketPath);
     counts.set(dir, (counts.get(dir) ?? 0) + 1);
   }
-  return [...counts].sort((a, b) => b[1] - a[1])[0]?.[0] ?? DEFAULT_SOCKET_DIR;
+  const observed = [...counts].sort((a, b) => b[1] - a[1])[0]?.[0];
+  if (observed) return observed;
+  // Modern Claude uses the private user runtime dir. Prefer it when present,
+  // including a cold start with no live Claude; never create/change its parent.
+  if (process.platform === 'linux') {
+    const runtime = `/run/user/${process.getuid()}`;
+    try {
+      const s = fs.lstatSync(runtime);
+      if (s.isDirectory() && !s.isSymbolicLink() && ownedByUs(s) && !(s.mode & 0o077)) return path.join(runtime, 'cc-socks');
+    } catch { /* Older hosts use the original fallback. */ }
+  }
+  return DEFAULT_SOCKET_DIR;
 }
 
 // ---------------------------------------------------------------------------
@@ -535,6 +559,24 @@ export async function createPeer(opts) {
   }
 
   const sessionsNow = () => listSessions({ env, platform, excludePid: pid, readStarts, pidDomain });
+  const stableAddress = opts.sessionId ? `bridge:${opts.host}:${opts.sessionId}` : undefined;
+  if (stableAddress && !parseMailboxAddress(stableAddress)) throw new Error('Invalid durable peer identity.');
+  const knownSessions = async () => {
+    const live = await sessionsNow();
+    if (!stableAddress) return live;
+    const known = await listMailboxSessions({ env });
+    const durable = known.filter(s => s.address !== stableAddress).map(s => {
+      const endpoint = live.find(l => l.bridgeSessionId === s.sessionId && l.host === s.host);
+      return { ...s, claude: s.host === 'claude', bridgeDelivery: true,
+        status: endpoint ? 'online' : 'offline', socketPath: endpoint?.socketPath,
+        socketAddress: endpoint?.address, pid: endpoint?.pid, wakeMode: endpoint?.wakeMode };
+    });
+    const registered = new Set(known.map(s => s.address));
+    return [...live.filter(s => {
+      const identity = s.bridgeSessionId || (s.claude && s.sessionId);
+      return !identity || !registered.has(`bridge:${s.host}:${identity}`);
+    }), ...durable];
+  };
   const registryDir = registryDirFor(env);
   const registryFile = path.join(registryDir, `${pid}.json`);
   const configuredSocketDir = opts.socketDir ?? env.CLAUDE_BRIDGE_SOCKET_DIR ?? socketDirFor(await sessionsNow());
@@ -578,9 +620,12 @@ export async function createPeer(opts) {
         // Resolve the sender's host from its registry entry, not the body or name prefix.
         const sender = readRecords(registryDir).find((r) => socketAddress(r.messagingSocketPath) === parsed.message.from && pidAlive(r.pid) && (r.pidDomain === undefined || r.pidDomain === pidDomain));
         const senderKind = typeof sender?.kind === 'string' ? 'claude'
-          : sender?.entrypoint === 'codex-claude-agy-bridge' && ['codex', 'agy'].includes(sender.bridgeHost) ? sender.bridgeHost
+          : sender?.entrypoint === 'codex-claude-agy-bridge' && ['codex', 'agy', 'claude'].includes(sender.bridgeHost) ? sender.bridgeHost
           : undefined;
+        const stableSender = sender?.entrypoint === 'codex-claude-agy-bridge'
+          ? parseMailboxAddress(`bridge:${sender.bridgeHost}:${sender.bridgeSessionId}`)?.address : undefined;
         const accepted = opts.onMessage({ id: randomUUID(), ...parsed.message,
+          ...(stableSender && { from: stableSender }),
           ...(typeof sender?.name === 'string' && sender.name && { fromName: sender.name }),
           ...(senderKind && { senderKind }), ts: Date.now() });
         if (typeof accepted?.then === 'function') {
@@ -676,14 +721,16 @@ export async function createPeer(opts) {
         peerProtocol: 1,
         peerFeatures: [],
         bridgeDelivery: DELIVERY_CAPABILITY,
-        ...(['codex', 'agy'].includes(opts.host) && { bridgeHost: opts.host }),
+        ...(['codex', 'agy', 'claude'].includes(opts.host) && { bridgeHost: opts.host }),
+        ...(opts.sessionId && { bridgeSessionId: opts.sessionId }),
+        ...(opts.wakeMode && { bridgeWakeMode: opts.wakeMode }),
         entrypoint: 'codex-claude-agy-bridge',
         pidDomain,
         messagingSocketPath: socketPath,
         name,
         nameSource: 'user',
         nameSince,
-        status: 'idle',
+        status: 'online',
         updatedAt: now,
         statusUpdatedAt: now,
       })
@@ -700,9 +747,9 @@ export async function createPeer(opts) {
   }
 
   return {
-    info: () => ({ name, socketPath, address: from }),
+    info: () => ({ name, socketPath, address: from, ...(stableAddress && { stableAddress }), host: opts.host }),
 
-    sessions: sessionsNow,
+    sessions: knownSessions,
 
     /** Re-register under a new name, and optionally a new working folder. */
     rename(newName, newCwd = cwd) {
@@ -718,13 +765,20 @@ export async function createPeer(opts) {
      * "delivered" always requires an explicit correlated receipt. Silence is "unconfirmed",
      * because a flushed socket write does not establish acceptance or host consumption.
      */
-    async send(to, text, delivery = 'normal') {
+    async send(to, text, delivery = 'normal', { forwarded = false } = {}) {
       delivery = deliveryMode(delivery);
       if (closed) throw new Error('The bridge is shut down.');
-      const target = resolveTarget(to, await sessionsNow());
+      const target = resolveTarget(to, await knownSessions());
       if (closed) throw new Error('The bridge is shut down.');
-      if (target.socketPath === socketPath) throw new Error('That address is this bridge itself.');
+      if (target.socketPath === socketPath || (stableAddress && target.address === stableAddress)) throw new Error('That address is this bridge itself.');
       if (typeof text !== 'string' || !text.trim()) throw new Error('The message is empty.');
+      if (Buffer.byteLength(text) > 400_000 || text.includes('\0')) throw new Error('Message is invalid or too large.');
+      if (parseMailboxAddress(target.address)) {
+        const msgId = randomUUID();
+        await enqueueMailbox(target.address, { id: msgId, from: stableAddress || from, fromName: name,
+          senderKind: opts.host, text, delivery, ts: Date.now() }, { env });
+        return { msgId, target, delivery, status: 'queued' };
+      }
       if (activeSends.size >= MAX_PENDING_SENDS) throw new Error('Too many messages are awaiting delivery receipts.');
       if (delivery !== 'normal' && !target.bridgeDelivery) {
         throw new Error('Urgent/FYI delivery requires an updated bridge peer; native Claude and older peers support normal only. Nothing sent.');
@@ -732,7 +786,9 @@ export async function createPeer(opts) {
       const msgId = randomUUID();
       // Native Claude can display the message as a user turn. Put provenance inside
       // the body too; updated bridge peers build their own envelope on reception.
-      const body = target.bridgeDelivery ? text : formatPeerMessage({from, fromName: name, senderKind: opts.host, text}, {reply: false});
+      // Only the internal Claude adapter supplies forwarded=true, after formatting
+      // the durable original sender. It is never part of the public tool schema.
+      const body = forwarded || target.bridgeDelivery ? text : formatPeerMessage({from, fromName: name, senderKind: opts.host, text}, {reply: false});
       const frame = encodeFrame(from, name, body, msgId, delivery);
       if (Buffer.byteLength(frame, 'utf8') > 1024 * 1024) throw new Error('The encoded message exceeds the 1 MiB limit.');
       activeSends.add(msgId);
