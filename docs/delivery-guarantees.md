@@ -38,7 +38,7 @@ State is a bounded JSON snapshot. Updates write a private temporary file, flush 
 
 Antigravity control sockets use the same ownership mechanism in a private `<control-socket>.locks` directory. Ownership spans stale-socket recovery, binding and cleanup, so competing bridge processes cannot replace one another's live endpoint. Control ownership is acquired before inbox ownership to keep concurrent startup consistent.
 
-The receiver persists each accepted message and its native ID before acknowledging it. Identity for duplicate suppression is `(sender socket address, native message ID)`. A repeated ID with identical text is acknowledged without another inbox entry; different text with the same ID is refused. Frames lacking a native ID receive a generated internal ID and cannot be deduplicated across retransmissions. A sender whose socket address changes on restart also has a new deduplication identity.
+The receiver persists each accepted message and its native ID before acknowledging it. Identity for duplicate suppression is `(sender socket address, native message ID)`. A repeated ID with identical text and delivery mode is acknowledged without another inbox entry; different text or mode with the same ID is refused. Frames lacking a native ID receive a generated internal ID and cannot be deduplicated across retransmissions. A sender whose socket address changes on restart also has a new deduplication identity.
 
 Unread messages recover when the same host/session UUID starts again. Restarting into a different UUID intentionally does not inherit them. Do not delete state or lock directories belonging to a running bridge.
 
@@ -46,11 +46,19 @@ Unread messages recover when the same host/session UUID starts again. Restarting
 
 An automatic host push stays pending until `codex queue` or `agentapi send-message` reports success and the bridge commits completion. Pushes run one at a time. A simultaneous manual read cannot consume an in-flight push, and the pushed-message count changes only after success.
 
-If a host command is interrupted, or the host accepts a push but persisting completion fails, the bridge keeps the message readable and marks delivery uncertain. New messages do not automatically retry that ambiguous batch during the same process. Following a crash/restart, pending messages are replayed: a crash after host acceptance but before completion is saved can therefore produce a duplicate. Automatic recovery is at least once around that boundary, not exactly once.
+If a host command is interrupted, or the host accepts a push but persisting completion fails, the bridge keeps the message readable and marks delivery uncertain. New messages do not automatically retry that ambiguous batch during the same process. Following a crash/restart, pending normal/urgent messages are eligible for replay: a crash after host acceptance but before completion is saved can therefore produce a duplicate. Automatic recovery is at least once around that boundary, not exactly once.
 
 **Manual reads are consuming reads.** `read_claude_messages` commits removal when producing its response. There is no second client acknowledgement. A crash or lost client connection after that commit but before the client observes the response can lose that response. Cancellation observed before consumption leaves the message pending; control-client disconnection cancels a waiting read. No claim is made that returning a tool response proves the model has read or acted on it.
 
 Successful-push counters and delivery notices are transient. Pending messages and the retained incoming-ID history are durable. The bridge does not provide an execution ledger or a task-completion guarantee.
+
+## Priority and model-facing provenance (0.4.0)
+
+Updated bridge registry entries advertise support for the delivery extension. Normal uses the existing 500 ms debounce; urgent skips it without preempting a running push or a waiting reader; FYI is never automatically pushed, even when a normal/urgent batch arrives or after restart. Explicit reads return FYI messages, and an already waiting read may receive one. Push-disabled sessions keep all modes for explicit reads. An explicit urgent/FYI request fails without sending if the destination does not advertise support, including native Claude and legacy peers. Native Claude wire priority remains unchanged.
+
+Each bridged prompt labels its source as a peer agent, not the user. Updated bridge recipients derive the sender host and display name from a matching live local registry record where available; otherwise they use the claimed name and a generic agent label. The exact socket reply address is retained. This is provenance within the existing same-user trust boundary, not cryptographic identity. Native Claude receives an explicit sender label inside its native message wrapper; direct native Claude-to-Claude messaging is not modified.
+
+The normal-mode snapshot hashes remain compatible with 0.3.0. Non-normal receipt hashes carry a mode prefix; 0.3.0 will reject those snapshots rather than silently push FYI. Do not downgrade a session with such retained state. Upgrade/restart hosts normally; already running older bridges continue with their prior behavior.
 
 ## Resource limits
 

@@ -154,11 +154,8 @@ test('queueMessage refuses unsafe arguments and structured failures reported wit
 });
 
 test('formatPush formats Antigravity incoming messages', () => {
-  const text = formatPush([{ from: 'uds:/tmp/cc-socks/1.sock', fromName: 'vme', text: 'Ready.' }]);
-  assert.match(
-    text,
-    /^\[Message from Claude Code session "vme" - sent by another agent, not typed by the user\]\nReady\.\n\(To answer, call send_to_claude with to: "uds:\/tmp\/cc-socks\/1\.sock"\.\)/
-  );
+  const text = formatPush([{ from: 'uds:/tmp/cc-socks/1.sock', fromName: 'vme', senderKind: 'claude', text: 'Ready.' }]);
+  assert.equal(text, '[Peer agent: Claude "vme"; NOT the user; reply: "uds:/tmp/cc-socks/1.sock"]\nReady.');
 });
 
 async function startAgyServer(t) {
@@ -255,7 +252,7 @@ test('agy end to end: lazy register, send, agentapi push, cli control socket, cl
     clientInfo: { name: 'antigravity', version: 'test' },
   });
   assert.equal(init.result.serverInfo.name, 'claude-bridge');
-  assert.match(init.result.instructions, /not the user/);
+  assert.match(init.result.instructions, /not the user/i);
 
   // Nothing registers before the first tool call (keeps short-lived `agy -p` calls out of Claude's list)
   assert.equal(s.record(), undefined);
@@ -309,7 +306,7 @@ test('agy end to end: lazy register, send, agentapi push, cli control socket, cl
   assert.match(sent.content[0].text, /^Delivered to "fake-claude"/);
   await waitFor(() => s.claude.frames.length === 1, { what: 'frame at fake Claude' });
   const frame = s.claude.frames[0];
-  assert.match(frame.message.content, /from-name="agy-agy-project">\nCheck the build\?\n</);
+  assert.match(frame.message.content, /from-name="agy-agy-project">\n\[Peer agent: Antigravity "agy-agy-project"; NOT the user\]\nCheck the build\?\n</);
 
   // Incoming reply pushes into Antigravity via `agentapi send-message`
   const bridgeSocket = decodeURIComponent(frame.from.slice(4));
@@ -320,8 +317,8 @@ test('agy end to end: lazy register, send, agentapi push, cli control socket, cl
     what: 'agentapi send-message call',
     timeoutMs: 20_000,
   });
-  assert.deepEqual(pushed.slice(0, 3), ['send-message', '--title=Claude Code (fake-claude)', CONV]);
-  assert.match(pushed[3], /^\[Message from Claude Code session "fake-claude"[^\n]*\]\nBuild is green\.\n/);
+  assert.deepEqual(pushed.slice(0, 3), ['send-message', '--title=Peer: Claude fake-claude', CONV]);
+  assert.match(pushed[3], /^\[Peer agent: Claude "fake-claude"; NOT the user; reply: "uds:[^"]+"\]\nBuild is green\.$/);
 
   // The stub writes argv before it exits: only durable completion proves queue acceptance.
   const snapshot = path.join(s.env.CLAUDE_CONFIG_DIR, 'bridge-inbox', `agy-${CONV}.json`);

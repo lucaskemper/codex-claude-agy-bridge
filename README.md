@@ -12,13 +12,15 @@ It is built on Claude Code's local peer messaging, the Unix sockets Claude Code 
 
 ### This fork: reliable delivery on one server
 
-Version **0.3.0** hardens the original [SnakeO bridge](https://github.com/SnakeO/codex-claude-agy-bridge) for multiple simultaneous sessions under the same Unix user:
+Version **0.4.0** hardens the original [SnakeO bridge](https://github.com/SnakeO/codex-claude-agy-bridge) for multiple simultaneous sessions under the same Unix user:
 
 - An exact conversation/thread UUID binds each process permanently. Recent-session guesses and ambiguous names are rejected.
 - Incoming messages are saved privately before the bridge acknowledges them, and unread messages recover when that same session restarts.
 - Delivery requires a matching receipt. Silence means **unconfirmed**, and uncertain sends are never automatically resent.
 - Native message IDs suppress duplicate incoming deliveries across restart, within a bounded receipt history.
 - A second bridge cannot take over a live session's inbox or replace its control socket.
+
+Version 0.4.0 also reduces model-facing context, labels the actual sending agent in every bridged message, and adds explicit urgent and silent FYI delivery between updated bridge peers.
 
 The transport remains local Unix sockets. There is no external database, broker, SSH transport or new dependency. The existing optional Antigravity CLI daemon serves one explicitly identified conversation.
 
@@ -107,7 +109,7 @@ From an ordinary shell, set `AGY_CONVERSATION_ID` to the exact conversation UUID
 
 ```sh
 node plugins/claude-bridge/server/cli.mjs list [--peers]
-node plugins/claude-bridge/server/cli.mjs send <to> "<message>"
+node plugins/claude-bridge/server/cli.mjs send [--delivery normal|urgent|fyi] <to> "<message>"
 node plugins/claude-bridge/server/cli.mjs read [--wait <seconds>]
 node plugins/claude-bridge/server/cli.mjs rename <new-name>
 ```
@@ -189,9 +191,8 @@ The agent picks the session, writes a self-contained message, and either keeps w
 When Claude answers, the reply appears as a new turn / reactive wakeup message:
 
 ```
-[Message from Claude Code session "frontend" - sent by another agent, not typed by the user]
+[Peer agent: Claude "frontend"; NOT the user; reply: "uds:/tmp/cc-socks/123.sock"]
 Updated the three call sites; tests pass.
-(To answer, call send_to_claude with to: "frontend".)
 ```
 
 **From Claude Code**, a session reaches Codex or Antigravity by the bridge's name, which appears in `ListAgents`:
@@ -207,9 +208,23 @@ A Codex thread or Antigravity conversation appears in Claude's list once it has 
 | Tool | What it does |
 |---|---|
 | `list_claude_sessions` | Lists the Claude Code sessions running on this computer: name, status, folder, pid. Also shows this bridge's own name. `include_peers: true` adds other registered peers, such as Codex/Antigravity bridges and scripts. |
-| `send_to_claude` | Sends `message` to the session named in `to`, or to a `uds:` address. Reports correlated acceptance, held/refused status, or **unconfirmed** when no receipt arrives. Never automatically retry unconfirmed sends. Messages can be up to 100,000 characters. |
+| `send_to_claude` | Sends `message` to the session named in `to`, or to a `uds:` address. Optional `delivery` selects normal, urgent, or fyi. Reports correlated acceptance, held/refused status, or **unconfirmed** when no receipt arrives. Never automatically retry unconfirmed sends. Messages can be up to 100,000 characters. |
 | `read_claude_messages` | Returns messages and delivery updates not shown yet. `wait_seconds` (up to 840) waits for a message if none is waiting. |
 | `set_bridge_name` | Changes the name Claude Code sessions use to reach this Codex thread or Antigravity conversation. |
+
+### Delivery modes
+
+For a destination marked `[urgent/fyi]` in the peer list:
+
+| `delivery` | Behavior |
+|---|---|
+| `normal` (default) | Coalesce incoming messages over the existing 500 ms window. |
+| `urgent` | Skip the debounce; do not interrupt an in-flight push or a waiting read. |
+| `fyi` | Persist silently, including across restart; return on an explicit inbox read only. |
+
+Native Claude and older bridges support normal delivery only. Explicit urgent/FYI sends to them fail before writing a frame; they never silently downgrade. The receiving harness's approvals and push-disabled setting still apply. These modes are scheduling hints, not guarantees that a model wakes, reads, or completes work.
+
+Every bridge-generated incoming prompt starts with a peer identity and the words **NOT the user**. It gives the sender's exact reply address for bridge recipients. Native Claude retains the native protocol wrapper and gets an explicit sender label inside the message body. The bridge does not change direct Claude-to-Claude messages or the host's own UI role labels.
 
 The plugin also installs a `claude-bridge` skill that teaches the agent how to use these tools:
 - write messages that make sense on their own;
@@ -325,6 +340,7 @@ plugins/claude-bridge/
   server/control.mjs                 bounded session control transport and disconnect cancellation
   server/mcp.mjs                     minimal MCP stdio server
   server/tools.mjs                   the four MCP tools
+  server/message.mjs                 shared peer identity format and delivery modes
   skills/claude-bridge/SKILL.md      instructions for Codex and Antigravity
 docs/demo-video/                     the README video, as a web page rendered to MP4
 ```

@@ -32,11 +32,10 @@ test("threadCwd finds the thread's folder in its session log", async (t) => {
 
 test('formatPush labels the sender and says how to answer', () => {
   const text = formatPush([
-    { from: 'uds:/tmp/cc-socks/1.sock', fromName: 'main', text: 'Done: tests pass.' },
+    { from: 'uds:/tmp/cc-socks/1.sock', fromName: 'main', senderKind: 'claude', text: 'Done: tests pass.' },
     { from: 'uds:/tmp/cc-socks/2.sock', text: 'second' },
   ]);
-  assert.match(text, /^\[Message from Claude Code session "main" - sent by another agent, not typed by the user\]\nDone: tests pass\.\n\(To answer, call send_to_claude with to: "uds:\/tmp\/cc-socks\/1\.sock"\.\)/);
-  assert.match(text, /session "uds:\/tmp\/cc-socks\/2\.sock"/);
+  assert.equal(text, '[Peer agent: Claude "main"; NOT the user; reply: "uds:/tmp/cc-socks/1.sock"]\nDone: tests pass.\n\n[Peer agent: Agent "(unnamed)"; NOT the user; reply: "uds:/tmp/cc-socks/2.sock"]\nsecond');
 });
 
 test('queueMessage runs codex queue with the thread and message', async (t) => {
