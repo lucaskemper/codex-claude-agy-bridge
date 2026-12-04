@@ -8,6 +8,7 @@ import { createControlServer } from '../plugins/claude-bridge/server/control.mjs
 import { callControl } from '../plugins/claude-bridge/server/cli.mjs';
 import { controlIsLive, ensureSessionRelay, sessionControlPath } from '../plugins/claude-bridge/server/session.mjs';
 import { enqueueMailbox } from '../plugins/claude-bridge/server/mailbox.mjs';
+import { acquireLocalOwnership } from '../plugins/claude-bridge/server/inbox-store.mjs';
 import { readProcStart } from '../plugins/claude-bridge/server/peer.mjs';
 import { fixtureCleanup, tempDir, waitFor } from './helpers.mjs';
 
@@ -202,6 +203,43 @@ test('a proxy reconnects before its next operation and drains messages queued wh
   assert.match(await proxy.call('read_claude_messages'), /No new messages/);
 });
 
+test('startup retries an exited contender when the control ownership election has no winner', async (t) => {
+  const f = fixture(t);
+  const owner = await ownerProcess(t);
+  const release = acquireLocalOwnership(f.file, { label: 'Control socket' });
+  fixtureCleanup(t).add(release);
+  const starting = f.start(owner);
+  starting.catch(() => {});
+  try {
+    const log = f.file.replace(/\.ctrl$/, '.log');
+    await waitFor(() => fs.existsSync(log) && fs.readFileSync(log, 'utf8').includes('Relay startup failed: A bridge already owns this control socket'),
+      { what: 'failed contender to release its startup ownership claim' });
+  } finally {
+    release();
+  }
+  assert.equal(await starting, f.file);
+  assert.equal((await f.ping()).ownerPid, owner.pid);
+  assert.equal((await f.ping()).ownerStart, owner.start);
+  assert.equal(f.records().filter(record => record.bridgeSessionId === SESSION).length, 1);
+});
+
+test('startup does not retry a daemon failure unrelated to ownership contention', async (t) => {
+  const f = fixture(t);
+  const owner = await ownerProcess(t);
+  fs.writeFileSync(path.join(f.env.CLAUDE_BRIDGE_STATE_DIR, `codex-${SESSION}.json`), '{invalid', { mode: 0o600 });
+  // The parent may observe the failed ping before it observes the child's exit.
+  // Either boundary must reject without starting another daemon.
+  await assert.rejects(f.start(owner));
+  const logFile = f.file.replace(/\.ctrl$/, '.log');
+  const log = await waitFor(() => {
+    const text = fs.readFileSync(logFile, 'utf8');
+    return text.includes('Relay startup failed: Corrupt inbox snapshot:') && text;
+  }, { what: 'original corrupt snapshot failure' });
+  assert.equal(log.match(/Relay startup failed:/g)?.length, 1, log);
+  await waitFor(() => !fs.existsSync(f.file), { what: 'failed relay endpoint cleanup' });
+  assert.equal(await controlIsLive(f.file), false);
+});
+
 test('concurrent starts with different live native owners cannot both claim the same session', async (t) => {
   const f = fixture(t);
   const first = await ownerProcess(t);
@@ -209,7 +247,13 @@ test('concurrent starts with different live native owners cannot both claim the 
   const results = await Promise.allSettled([f.start(first), f.start(second)]);
   const accepted = results.filter(result => result.status === 'fulfilled');
   const refused = results.filter(result => result.status === 'rejected');
-  assert.equal(accepted.length, 1, 'only the winning native generation may acquire this relay');
+  const diagnostic = () => {
+    const log = f.file.replace(/\.ctrl$/, '.log');
+    return `only the winning native generation may acquire this relay; outcomes: ${results.map(result =>
+      result.status === 'fulfilled' ? 'accepted' : String(result.reason?.stack || result.reason)).join('\n')}\n` +
+      (fs.existsSync(log) ? fs.readFileSync(log, 'utf8') : '(no relay log)');
+  };
+  assert.equal(accepted.length, 1, diagnostic());
   assert.equal(refused.length, 1);
   assert.match(refused[0].reason.message, /another live native process|another native process won/i);
   const status = await f.ping();

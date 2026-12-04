@@ -64,6 +64,8 @@ Batches are limited by the complete formatted UTF-8 payload, including sender he
 
 Private control endpoints use full host/UUID names. An owner lock spans stale-socket inspection, binding and cleanup; PID plus process start identifies ownership. Concurrent starters either share the existing session endpoint or fail without deleting it. Inode comparisons keep an exiting owner from unlinking a replacement socket.
 
+An ownership election can safely reject all simultaneous contenders. The lifecycle starter retries that specific completed contention exit with bounded jitter before any user operation is sent. Other startup failures, including corrupt state, remain terminal. A startup retry never resends a message.
+
 Lifecycle attach validates identity. A relay belonging to another still-live native process is not taken over. Replacing a relay whose owner is proven dead/reused requires matching the old owner generation. SessionEnd cannot stop a newer owner's relay. Relays with a native owner also check that PID/start every 15 seconds, solely for lifecycle cleanup; message delivery is filesystem-event-driven and never polls a model.
 
 A proxy can resolve a replacement control endpoint before sending a new operation. It never automatically repeats an operation after a write attempt whose result may have been lost. On abrupt shutdown, accepted inbox/mailbox state survives; live registry entries and sockets are removed on ordinary close.

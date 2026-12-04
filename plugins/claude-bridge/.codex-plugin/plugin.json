@@ -1,7 +1,7 @@
 {
   "name": "claude-bridge",
   "version": "0.5.0",
-  "description": "Two-way chat between Codex or Antigravity (agy) and the Claude Code sessions running on your computer.",
+  "description": "Durable local peer messaging between Codex, Claude Code and Antigravity sessions, with explicit sender identity.",
   "author": {
     "name": "Jacob Chapa",
     "url": "https://github.com/SnakeO"
@@ -24,8 +24,8 @@
   "hooks": "./hooks/codex.json",
   "interface": {
     "displayName": "Claude Bridge",
-    "shortDescription": "Message local Claude Code sessions and get their replies",
-    "longDescription": "Lets Codex and Antigravity (agy) find the Claude Code sessions running on this computer, send them messages, and receive their replies as new turns. It uses Claude Code's local peer messaging, so a Claude session can also message Codex or Antigravity with SendMessage.",
+    "shortDescription": "Message local Codex, Claude Code and Antigravity sessions",
+    "longDescription": "Find and message Codex, Claude Code and Antigravity agents on this computer. Stable session addresses retain queued messages across restarts, and every message identifies its sender. Native lifecycle hooks register conversations automatically; delivery follows each host's available native interface.",
     "developerName": "Jacob Chapa",
     "category": "Developer Tools",
     "capabilities": [
@@ -34,8 +34,8 @@
     ],
     "websiteURL": "https://github.com/lucaskemper/codex-claude-agy-bridge",
     "defaultPrompt": [
-      "List the Claude Code sessions on this computer",
-      "Ask Claude Code to review my latest change"
+      "List the Codex, Claude Code and Antigravity sessions on this computer",
+      "Ask the selected agent to review my latest change"
     ],
     "brandColor": "#3D6B8E",
     "composerIcon": "./assets/icon.svg",

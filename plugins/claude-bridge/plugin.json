@@ -1,7 +1,7 @@
 {
   "name": "claude-bridge",
   "version": "0.5.0",
-  "description": "Two-way chat between Antigravity (agy) and the Claude Code sessions running on your computer.",
+  "description": "Durable local peer messaging between Antigravity, Codex and Claude Code sessions, with explicit sender identity.",
   "author": {
     "name": "Jacob Chapa",
     "url": "https://github.com/SnakeO"

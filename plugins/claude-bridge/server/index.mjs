@@ -103,7 +103,10 @@ async function connect(id) {
     if (process.env.CLAUDE_BRIDGE_CONTROL !== '0') {
       agy.ensureControlSocketDir();
       controlServer = await createControlServer({ socketPath: sessionControlPath(HOST, boundSessionId), handler: async (req, signal) => {
-        const requested = sessionIdentity(req.host || HOST, req.sessionId || req.conversationId);
+        const ids = [req.sessionId, req.conversationId].filter(value => value !== undefined)
+          .map(value => sessionIdentity(req.host ?? HOST, value));
+        if (!ids.length || new Set(ids.map(value => value.sessionId)).size !== 1) throw new Error('Missing or conflicting control session identities.');
+        const requested = ids[0];
         if (requested.host !== HOST || requested.sessionId !== boundSessionId) throw new Error('Control request belongs to a different session.');
         await connecting;
         const ownerPid = process.env.CLAUDE_BRIDGE_OWNER_PID || (native.nativePid || native.hostPid ? String(native.nativePid || native.hostPid) : undefined);
@@ -112,7 +115,9 @@ async function connect(id) {
           ownerPid, ownerStart, wakeMode });
         if (req.tool === 'bridge_hook_read') {
           if (HOST !== 'agy') throw new Error('Hook delivery is only supported by Antigravity.');
+          if (signal.aborted) return JSON.stringify({ text: '' });
           if (wakeMode === 'next-turn') await mailboxWatcher?.drain().catch(err => log('Hook mailbox drain retained pending mail:', err.message));
+          if (signal.aborted) return JSON.stringify({ text: '' });
           return JSON.stringify({ text: wakeMode === 'next-turn' ? formatPush(inbox.take({ autoOnly: true }).messages) : '' });
         }
         if (req.tool === 'bridge_stop') {
@@ -219,7 +224,12 @@ if (isDaemon) {
       ownerTimer.unref();
       await checkOwner();
     }
-  } catch (err) { log('Relay startup failed:', err.message); shutdown(1); }
+  } catch (err) {
+    log('Relay startup failed:', err.message);
+    // Only a completed ownership-contention attempt is safe for the lifecycle
+    // starter to retry. Corrupt state and other startup failures stay terminal.
+    shutdown(err.code === 'LOCAL_OWNER_ACTIVE' || err.cause?.code === 'LOCAL_OWNER_ACTIVE' ? 75 : 1);
+  }
 } else {
   createMcpServer({ name: 'claude-bridge', version: VERSION, instructions: INSTRUCTIONS,
     tools: tools.map(tool => ({ ...tool, handler: async (args, context = {}) => {

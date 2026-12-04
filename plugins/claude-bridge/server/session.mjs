@@ -72,24 +72,35 @@ export async function ensureSessionRelay(host, sessionId, { cwd, env = process.e
   }
   const dir = ensureControlSocketDir(env);
   const logFile = path.join(dir, `${host}-${id.sessionId}.log`);
-  const fd = fs.openSync(logFile, fs.constants.O_WRONLY | fs.constants.O_APPEND | fs.constants.O_CREAT | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK, 0o600);
-  let child;
-  try {
-    const s = fs.fstatSync(fd);
-    if (!s.isFile() || s.nlink !== 1 || s.uid !== process.getuid() || (s.mode & 0o077)) throw new Error('Unsafe relay log file.');
-    child = spawn(process.execPath, [fileURLToPath(new URL('./index.mjs', import.meta.url)), '--daemon'], {
-      detached: true, stdio: ['ignore', fd, fd],
-      env: { ...env, CLAUDE_BRIDGE_HOST: host, CLAUDE_BRIDGE_SESSION_ID: id.sessionId,
-        ...(cwd && { CLAUDE_BRIDGE_PROJECT_DIR: cwd }),
-        ...(host === 'agy' && { AGY_CONVERSATION_ID: id.sessionId, ...(cwd && { AGY_PROJECT_DIR: cwd }) }) },
+  const startRelay = () => {
+    const fd = fs.openSync(logFile, fs.constants.O_WRONLY | fs.constants.O_APPEND | fs.constants.O_CREAT | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK, 0o600);
+    let child;
+    try {
+      const s = fs.fstatSync(fd);
+      if (!s.isFile() || s.nlink !== 1 || s.uid !== process.getuid() || (s.mode & 0o077)) throw new Error('Unsafe relay log file.');
+      child = spawn(process.execPath, [fileURLToPath(new URL('./index.mjs', import.meta.url)), '--daemon'], {
+        detached: true, stdio: ['ignore', fd, fd],
+        env: { ...env, CLAUDE_BRIDGE_HOST: host, CLAUDE_BRIDGE_SESSION_ID: id.sessionId,
+          ...(cwd && { CLAUDE_BRIDGE_PROJECT_DIR: cwd }),
+          ...(host === 'agy' && { AGY_CONVERSATION_ID: id.sessionId, ...(cwd && { AGY_PROJECT_DIR: cwd }) }) },
+      });
+    } finally { fs.closeSync(fd); }
+    const attempt = { error: null, exited: false, exitCode: null, signal: null, retryAt: Infinity };
+    child.once('error', err => { attempt.error = err; });
+    child.once('exit', (code, signal) => {
+      attempt.exited = true;
+      attempt.exitCode = code;
+      attempt.signal = signal;
+      attempt.retryAt = Date.now() + 50 + Math.floor(Math.random() * 200);
     });
-  } finally { fs.closeSync(fd); }
-  let spawnError;
-  child.once('error', err => { spawnError = err; });
-  child.unref();
+    child.unref();
+    return attempt;
+  };
+  let attempt = startRelay();
+  let starts = 1;
   // Bounded startup rendezvous, never a background message polling loop.
   for (let n = 0; n < 60; n++) {
-    if (spawnError) throw new Error(`Could not start relay: ${spawnError.code || 'spawn failed'}`);
+    if (attempt.error) throw new Error(`Could not start relay: ${attempt.error.code || 'spawn failed'}`);
     await new Promise(resolve => setTimeout(resolve, 50));
     if (await controlIsLive(file)) {
       const status = JSON.parse(await callControl(file, payload, { timeoutMs: 5000 }));
@@ -99,6 +110,18 @@ export async function ensureSessionRelay(host, sessionId, { cwd, env = process.e
         throw new Error('Another native process won this relay startup; refusing to attach to its session.');
       }
       return file;
+    }
+    if (attempt.exited) {
+      if (attempt.exitCode !== 75) {
+        throw new Error(`Relay startup failed (${attempt.signal || `exit ${attempt.exitCode}`}); inspect ${logFile}.`);
+      }
+      // The ownership election may safely reject every simultaneous contender.
+      // Retry only a completed contention exit, before any caller operation, and
+      // stagger retries so the same contenders do not keep rejecting each other.
+      if (starts < 6 && Date.now() >= attempt.retryAt) {
+        attempt = startRelay();
+        starts++;
+      }
     }
   }
   throw new Error(`Relay startup timed out; inspect ${logFile}.`);

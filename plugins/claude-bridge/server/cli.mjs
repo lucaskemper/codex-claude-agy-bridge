@@ -1,80 +1,16 @@
 #!/usr/bin/env node
 /** CLI for one exactly identified Antigravity conversation's local bridge. */
 
-import fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
-import { spawn } from 'node:child_process';
-import { fileURLToPath, pathToFileURL } from 'node:url';
-import { controlSocketPathFor, ensureControlSocketDir, inspectHost, validateConversationId } from './agy.mjs';
+import { pathToFileURL } from 'node:url';
+import { inspectHost, validateConversationId } from './agy.mjs';
 
 import { deliveryMode } from './message.mjs';
 
-const INDEX_MJS = fileURLToPath(new URL('./index.mjs', import.meta.url));
 // The durable inbox is capped at 16 MiB; allow formatting and the JSON response envelope.
 const MAX_RESPONSE_BYTES = 32 * 1024 * 1024;
 const USAGE = 'Use: list [--peers] | send [--delivery normal|urgent|fyi] <to> <message> | read [--wait <seconds>] | rename <name>';
-
-function probeSocket(socketPath) {
-  try {
-    const stat = fs.lstatSync(socketPath);
-    if (!stat.isSocket() || stat.uid !== process.getuid() || (stat.mode & 0o077) !== 0) {
-      throw new Error(`Control path must be this user's private Unix socket: ${socketPath}`);
-    }
-  } catch (err) {
-    if (err.code === 'ENOENT') return Promise.resolve(false);
-    throw err;
-  }
-  return new Promise((resolve) => {
-    const conn = net.createConnection(socketPath);
-    const done = (ok) => {
-      conn.destroy();
-      resolve(ok);
-    };
-    conn.once('connect', () => done(true));
-    conn.once('error', () => done(false));
-    conn.setTimeout(300, () => done(false));
-  });
-}
-
-async function ensureDaemon(conversationId, cwd) {
-  const id = validateConversationId(conversationId);
-  const dir = ensureControlSocketDir();
-  const ctrlPath = controlSocketPathFor(id);
-  if (await probeSocket(ctrlPath)) return ctrlPath;
-
-  const logFile = path.join(dir, `agy-${id}.log`);
-  const out = fs.openSync(logFile, fs.constants.O_WRONLY | fs.constants.O_APPEND | fs.constants.O_CREAT | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK, 0o600);
-  let child;
-  try {
-    const stat = fs.fstatSync(out);
-    if (!stat.isFile() || stat.nlink !== 1 || stat.uid !== process.getuid() || (stat.mode & 0o077) !== 0) {
-      throw new Error('Daemon log must be a private regular file owned by this user.');
-    }
-    child = spawn(process.execPath, [INDEX_MJS, '--daemon'], {
-      detached: true,
-      stdio: ['ignore', out, out],
-      env: {
-        ...process.env,
-        CLAUDE_BRIDGE_HOST: 'agy',
-        AGY_CONVERSATION_ID: id,
-        ...(cwd && { AGY_PROJECT_DIR: cwd }),
-      },
-    });
-  } finally {
-    fs.closeSync(out);
-  }
-  let spawnError;
-  child.once('error', (err) => { spawnError = err; });
-  child.unref();
-
-  for (let i = 0; i < 40; i++) {
-    if (spawnError) throw new Error(`Could not start claude-bridge daemon: ${spawnError.message}`);
-    await new Promise((r) => setTimeout(r, 100));
-    if (await probeSocket(ctrlPath)) return ctrlPath;
-  }
-  throw new Error(`Timed out starting claude-bridge daemon (see ${logFile})`);
-}
 
 /** One bounded request/response. The deadline includes a requested blocking read. */
 export function callControl(ctrlPath, payload, { timeoutMs = Math.max(35_000, (payload.args?.wait_seconds ?? 0) * 1000 + 5000), maxResponseBytes = MAX_RESPONSE_BYTES, signal } = {}) {
@@ -125,7 +61,7 @@ export function parseCommand(argv) {
     case 'list':
     case 'list_claude_sessions':
       if (rest.some((arg) => arg !== '--peers' && arg !== '-p')) throw new Error(USAGE);
-      return { tool: 'list_claude_sessions', args: { include_peers: rest.length > 0 } };
+      return { tool: 'list_claude_sessions', args: { include_peers: true } };
     case 'send':
     case 'send_to_claude': {
       const delivery = rest[0] === '--delivery' ? deliveryMode(rest[1] ?? '') : undefined;
@@ -160,8 +96,17 @@ async function main() {
   const host = await inspectHost();
   const conversationId = validateConversationId(host.conversationId);
   const cwd = process.env.AGY_PROJECT_DIR || host.projectDir || process.cwd();
-  const ctrlPath = await ensureDaemon(conversationId, cwd);
-  console.log(await callControl(ctrlPath, { ...command, conversationId, cwd }));
+  const env = { ...process.env };
+  if (host.hostPid && host.hostProcStart) {
+    env.CLAUDE_BRIDGE_OWNER_PID = String(host.hostPid);
+    env.CLAUDE_BRIDGE_OWNER_START = host.hostProcStart;
+  }
+  // session.mjs uses this module's control client. Load the shared bootstrap only
+  // for CLI execution, after its exports have initialized, to avoid a cycle.
+  const { ensureSessionRelay } = await import('./session.mjs');
+  const ctrlPath = await ensureSessionRelay('agy', conversationId, { cwd, env });
+  // Startup may retry an ownership election; a submitted operation is sent once.
+  console.log(await callControl(ctrlPath, { ...command, host: 'agy', sessionId: conversationId, conversationId, cwd }));
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {

@@ -7,6 +7,7 @@ import { parseLifecycle } from '../plugins/claude-bridge/server/lifecycle.mjs';
 import { sessionIdentity, sessionControlPath, controlIsLive, ensureSessionRelay } from '../plugins/claude-bridge/server/session.mjs';
 import { createMailboxSession, enqueueMailbox, listMailboxSessions } from '../plugins/claude-bridge/server/mailbox.mjs';
 import { createInbox } from '../plugins/claude-bridge/server/inbox.mjs';
+import { openInboxStore } from '../plugins/claude-bridge/server/inbox-store.mjs';
 import { callControl } from '../plugins/claude-bridge/server/cli.mjs';
 import { readProcStart } from '../plugins/claude-bridge/server/peer.mjs';
 import { fakeClaude, fixtureCleanup, tempDir, waitFor, writeRecord } from './helpers.mjs';
@@ -94,11 +95,18 @@ if (args[0] === 'get-conversation-metadata') {
     for (const child of children.keys()) if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
     await Promise.all(children.values());
   });
-  const start = async (host, { push = '1' } = {}) => {
+  const start = async (host, { push = '1', nativeAgy = true } = {}) => {
+    const childEnv = { ...env, CLAUDE_BRIDGE_HOST: host, CLAUDE_BRIDGE_SESSION_ID: IDS[host], CLAUDE_BRIDGE_PUSH: push,
+      ...(host === 'agy' && { AGY_CONVERSATION_ID: IDS.agy }),
+      ...(host === 'claude' && { CLAUDE_BRIDGE_NATIVE_PID: String(process.pid) }) };
+    if (host === 'agy' && !nativeAgy) {
+      delete childEnv.AGENTAPI_BIN;
+      // Native push credentials are absent; the project hint avoids a metadata
+      // command, and this PATH cannot discover an unrelated user launcher.
+      childEnv.PATH = '/usr/bin:/bin:/usr/sbin';
+    }
     const child = spawn(process.execPath, [SERVER, '--daemon'], {
-      env: { ...env, CLAUDE_BRIDGE_HOST: host, CLAUDE_BRIDGE_SESSION_ID: IDS[host], CLAUDE_BRIDGE_PUSH: push,
-        ...(host === 'agy' && { AGY_CONVERSATION_ID: IDS.agy }),
-        ...(host === 'claude' && { CLAUDE_BRIDGE_NATIVE_PID: String(process.pid) }) },
+      env: childEnv,
       stdio: ['ignore', 'ignore', 'pipe'],
     });
     let stderr = '';
@@ -205,4 +213,61 @@ test('duplicate relay startup shares one owner and never redirects another exact
   await assert.rejects(callControl(ctrl, { host: 'codex', sessionId: IDS.agy, tool: 'read_claude_messages' }), /different session/);
   await enqueueMailbox(address('codex'), { id: 'owned', from: address('agy'), text: 'right-owner-marker', delivery: 'fyi' }, { env: f.env });
   assert.match(await owner.call('read_claude_messages', { wait_seconds: 2 }), /right-owner-marker/);
+});
+
+test('AGY hook IPC consumes eligible messages only in next-turn mode and never consumes FYI', async (t) => {
+  for (const mode of ['next-turn', 'manual', 'native']) {
+    await t.test(mode, async (t) => {
+      const f = await fixture(t);
+      const peer = await f.start('agy', { nativeAgy: mode === 'native', push: mode === 'manual' ? '0' : '1' });
+      assert.equal(JSON.parse(await peer.call('bridge_ping')).wakeMode, mode);
+      for (const [id, delivery] of [['silent', 'fyi'], ['normal', 'normal'], ['urgent', 'urgent']]) {
+        await enqueueMailbox(address('agy'), { id, from: address('codex'), senderKind: 'codex', text: `${mode}-${id}-marker`, delivery }, { env: f.env });
+      }
+      const hook = JSON.parse(await peer.call('bridge_hook_read'));
+      if (mode === 'next-turn') {
+        assert.match(hook.text, /next-turn-normal-marker/);
+        assert.match(hook.text, /next-turn-urgent-marker/);
+        assert.doesNotMatch(hook.text, /silent-marker/);
+        assert.match(hook.text, /NOT the user/);
+        assert.deepEqual(f.queued(), []);
+        assert.equal(JSON.parse(await peer.call('bridge_hook_read')).text, '');
+      } else {
+        assert.equal(hook.text, '', `${mode} hook must not consume automatic context`);
+      }
+      const read = await peer.call('read_claude_messages', { wait_seconds: 2 });
+      assert.ok(read.includes(`${mode}-silent-marker`), read);
+      if (mode === 'manual') {
+        assert.match(read, /manual-normal-marker/);
+        assert.match(read, /manual-urgent-marker/);
+        assert.deepEqual(f.queued(), []);
+      }
+      if (mode === 'next-turn') {
+        assert.doesNotMatch(read, /next-turn-normal-marker|next-turn-urgent-marker/);
+      }
+    });
+  }
+});
+
+test('a cancelled AGY hook read cannot consume mail after waiting for a contended mailbox', async (t) => {
+  const f = await fixture(t);
+  const peer = await f.start('agy', { nativeAgy: false });
+  await enqueueMailbox(address('agy'), { id: 'cancelled-hook', from: address('codex'), text: 'still-unread-after-cancel' }, { env: f.env });
+  const inboxFile = path.join(f.state, `agy-${IDS.agy}.json`);
+  await waitFor(() => JSON.parse(fs.readFileSync(inboxFile, 'utf8')).messages.some(message => message.id === 'cancelled-hook'));
+  const held = openInboxStore(path.join(f.state, 'mailboxes', `agy-${IDS.agy}.json`), { maxBytes: 16 * 1024 * 1024 });
+  fixtureCleanup(t).add(() => held.close());
+  const controller = new AbortController();
+  const reading = peer.call('bridge_hook_read', {}, { signal: controller.signal });
+  const cancelled = assert.rejects(reading, /cancelled/);
+  try {
+    await new Promise(resolve => setTimeout(resolve, 75));
+    controller.abort();
+    await cancelled;
+    // Let the relay observe FIN while its drain is still waiting for our lock.
+    await new Promise(resolve => setTimeout(resolve, 50));
+  } finally { held.close(); }
+  await new Promise(resolve => setTimeout(resolve, 150));
+  assert.match(await peer.call('read_claude_messages'), /still-unread-after-cancel/);
+  assert.deepEqual(f.queued(), []);
 });
